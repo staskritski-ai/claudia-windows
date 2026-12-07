@@ -142,6 +142,9 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:hsl(calc(va
 .pill.cost .sub{color:hsl(calc(var(--h) + 8deg) 35% 62%);font-size:11.5px;white-space:nowrap}
 .pill.cost.bump .val{animation:bump .6s ease}
 @keyframes bump{30%{transform:scale(1.18);text-shadow:0 0 12px currentColor}}
+#skill{background:transparent;color:inherit;border:0;font:inherit;max-width:180px;outline:none}
+#skill option{color:#222}
+.tools-badge{margin-left:6px;font-size:11px;padding:2px 7px;border-radius:999px}.tools-badge.yes{background:#1f5a32;color:#c9ffd9}.tools-badge.no{background:#5a1f1f;color:#ffd0d0}
 </style>
 </head>
 <body>
@@ -179,7 +182,8 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:hsl(calc(va
   <div class="workspace topbar">
     <div class="pill"><span class="lbl">📁 Папка</span><button id="cwd" title="Сменить рабочую папку">~/Desktop</button></div>
     <div class="pill"><span class="lbl">🛡 Режим</span><button id="mode" class="mode" title="Режим разрешений">авто</button></div>
-    <div class="pill"><span class="lbl">🧠 Модель</span><button id="model" class="mode" title="Сменить модель — дешевле или умнее">Opus 5.5</button></div>
+    <div class="pill"><span class="lbl">🧠 Модель</span><button id="model" class="mode" title="Сменить модель — дешевле или умнее">Opus 5.5</button><span id="tools" class="tools-badge"></span></div>
+    <div class="pill"><span class="lbl">🧩 Навык</span><select id="skill" title="Навык Claude Code (необязательно)"></select></div>
     <div class="pill cost" title="Сколько стоила текущая сессия. Обнуляется при новом диалоге (⌫) или смене папки."><span class="lbl">💰 Сессия</span><span id="session-cost" class="val">$0.000</span><span id="session-meta" class="sub">новая сессия</span></div>
     <div id="model-menu" class="model-menu" hidden></div>
   </div>
@@ -330,7 +334,7 @@ case 'catalog':if(Array.isArray(e.models)&&e.models.length)catalog=e.models;if(e
 case 'key_saved':$('key-note').textContent=e.message;if(e.ok){$('key').value='';}break;
 case 'bridge_down':setBusy(false);addMsg('error','Мост Claude остановился. Отправьте сообщение ещё раз — он перезапустится.');break;
 }};
-function applyStatus(s){const first=!ready;ready=true;state={...state,...s};if(s.cli_found===false)setStatus('Не найден Claude Code CLI: установите его по инструкции Anthropic и перезапустите приложение');if(typeof s.hue==='number'){applyHue(s.hue,false);try{localStorage.setItem('claudia-hue',String(s.hue))}catch{}}$('cwd').textContent=short(state.cwd);$('cwd').title=state.cwd;$('mode').textContent=MODE_LABEL[state.mode]||state.mode;$('mode-select').value=state.mode;
+function applyStatus(s){const first=!ready;ready=true;state={...state,...s};renderSkills();if(s.cli_found===false)setStatus('Не найден Claude Code CLI: установите его по инструкции Anthropic и перезапустите приложение');if(typeof s.hue==='number'){applyHue(s.hue,false);try{localStorage.setItem('claudia-hue',String(s.hue))}catch{}}$('cwd').textContent=short(state.cwd);$('cwd').title=state.cwd;$('mode').textContent=MODE_LABEL[state.mode]||state.mode;$('mode-select').value=state.mode;
 $('voice-toggle').setAttribute('aria-pressed',String(!!state.voice));$('voice-toggle').textContent=state.voice?'🔊':'🔇';$('voice-toggle').title=state.voice?'Озвучка ответов включена':'Озвучка ответов выключена';
 $('key-note').textContent=state.key_configured?'Ключ OpenRouter сохранён в Связке ключей macOS.':'Ключ OpenRouter не найден — вставьте его сюда.';
 renderSession();renderModels();$('splash-status').textContent=state.key_configured?'Системы готовы · Claude Code на связи':'Нужен ключ OpenRouter · откройте ⚙ после входа';
@@ -344,7 +348,7 @@ let catalog=[];
 function shortName(m){return String(m.name||m.id).replace(/^[^:]{1,30}:\s*/,'')}
 function chooseModel(id,label){$('model-menu').hidden=true;$('catalog').hidden=true;if(id!==state.model){bridge({type:'set',model:id});setStatus('Модель: '+(label||id))}}
 function renderModels(){const fav=state.models||[];const info=state.model_info||{};const favCur=fav.find(m=>m.id===state.model);
-const label=favCur?favCur.name:shortName(info);$('model').textContent=label||state.model||'—';$('model').title=`${label}: $${info.price||'?'} за 1 млн токенов${info.tools===false?' · ⚠ без инструментов':''}`;
+const label=favCur?favCur.name:shortName(info);$('model').textContent=label||state.model||'—';$('model').title=`${label}: $${info.price||'?'} за 1 млн токенов${info.tools===false?' · ⚠ без инструментов':''}`;const tb=$('tools');tb.textContent=info.tools===false?'✕ без инструментов':'✓ инструменты';tb.className='tools-badge '+(info.tools===false?'no':'yes');
 const list=favCur||!state.model?fav:[...fav,{id:state.model,name:shortName(info),note:'выбрана из каталога',price:info.price||'?'}];
 const sel=$('model-select');sel.innerHTML=list.map(m=>`<option value="${esc(m.id)}">${esc(m.name)} — ${esc(m.note)} · $${esc(m.price)}</option>`).join('');sel.value=state.model;
 const total=catalog.length||state.catalog_size||0;
@@ -390,6 +394,8 @@ $('new-chat').onclick=()=>{if(busy&&!confirm('Клаудия ещё работа
 $('voice-toggle').onclick=()=>bridge({type:'set',voice:!state.voice});
 $('mode').onclick=$('settings-open').onclick=()=>{$('settings').hidden=false};
 $('settings-close').onclick=()=>{$('settings').hidden=true};
+function renderSkills(){const sel=$('skill');if(!sel)return;const list=state.skills||[];sel.innerHTML='<option value="">без навыка</option>'+list.map(s=>`<option value="${esc(s.name)}" title="${esc(s.description)}">${esc(s.name)}</option>`).join('');sel.value=state.skill||''}
+$('skill').onchange=()=>bridge({type:'set',skill:$('skill').value||null});
 $('model').onclick=e=>{e.stopPropagation();$('model-menu').hidden=!$('model-menu').hidden};
 document.addEventListener('click',e=>{if(!$('model-menu').hidden&&!$('model-menu').contains(e.target))$('model-menu').hidden=true});
 $('settings-save').onclick=()=>{bridge({type:'set',mode:$('mode-select').value,model:$('model-select').value});const k=$('key').value.trim();if(k)bridge({type:'save_key',key:k});else $('settings').hidden=true};

@@ -53,6 +53,18 @@ class BridgeTests(unittest.TestCase):
         errors = [e for e in self.events if e["event"] == "error"]
         self.assertTrue(errors and "Claude Code CLI" in errors[-1]["message"])
 
+    def test_skills_are_listed_from_frontmatter(self):
+        folder = cb.HOME / ".claude" / "skills" / "demo"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text('---\nname: demo-skill\ndescription: "Проверка навыка"\n---\nbody', encoding="utf-8")
+        names = {skill["name"]: skill["description"] for skill in cb.list_skills()}
+        self.assertEqual(names.get("demo-skill"), "Проверка навыка")
+
+    def test_unknown_skill_is_rejected(self):
+        cb.handle({"type": "set", "skill": "no-such-skill"})
+        self.assertIsNone(cb.STATE.get("skill"))
+        self.assertTrue(any(e["event"] == "error" for e in self.events))
+
     @unittest.skipUnless(sys.platform == "win32", "Windows Credential Manager only")
     def test_windows_key_roundtrip(self):
         import keyring

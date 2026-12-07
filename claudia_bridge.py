@@ -84,7 +84,7 @@ def log(message: str) -> None:
 # ---------------------------------------------------------------- state
 
 def _default_state() -> dict:
-    return {"cwd": str(HOME / "Desktop"), "mode": "auto", "voice": False, "hue": 18, "model": DEFAULT_MODEL, "session_id": None, "session_cost": 0.0, "session_requests": 0, "history": []}
+    return {"skill": None, "cwd": str(HOME / "Desktop"), "mode": "auto", "voice": False, "hue": 18, "model": DEFAULT_MODEL, "session_id": None, "session_cost": 0.0, "session_requests": 0, "history": []}
 
 
 def load_state() -> dict:
@@ -157,6 +157,37 @@ def heal_state() -> None:
         log(f"state heal skipped: {exc}")
 
 
+def _skill_meta(path: Path) -> tuple[str, str]:
+    """Read name/description from the YAML frontmatter of a SKILL.md file."""
+    name, description = path.parent.name, ""
+    try:
+        head = path.read_text(encoding="utf-8", errors="replace")[:4000]
+    except OSError:
+        return name, description
+    match = re.match(r"^---\s*\n(.*?)\n---", head, re.S)
+    if match:
+        for line in match.group(1).splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() == "name" and value.strip():
+                name = value.strip().strip("\"'")
+            elif key.strip() == "description" and value.strip():
+                description = value.strip().strip("\"'")[:200]
+    return name, description
+
+
+def list_skills() -> list[dict]:
+    """Claude Code skills from the user folder and the working folder."""
+    roots = [HOME / ".claude" / "skills", Path(str(STATE["cwd"])) / ".claude" / "skills"]
+    found: dict[str, str] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for skill_md in sorted(root.glob("*/SKILL.md")):
+            name, description = _skill_meta(skill_md)
+            found.setdefault(name, description)
+    return [{"name": name, "description": description} for name, description in found.items()]
+
+
 def _status_payload_base() -> dict:
     with _state_lock:
         return {
@@ -183,6 +214,8 @@ def status_payload() -> dict:
     payload = _status_payload_base()
     payload["version"] = APP_VERSION
     payload["cli_found"] = _find_cli() is not None
+    payload["skills"] = list_skills()
+    payload["skill"] = STATE.get("skill")
     return payload
 
 
@@ -414,6 +447,9 @@ def run_claude(text: str, files: list[str]) -> None:
         session_id = STATE.get("session_id")
         voice = bool(STATE["voice"])
     prompt = text.strip()
+    skill = STATE.get("skill")
+    if skill:
+        prompt = f"Используй навык «{skill}» для этой задачи.\n\n" + (prompt or "Выполни задачу с помощью этого навыка.")
     add_dirs: list[str] = []
     clean_files = []
     for raw in files or []:
@@ -680,6 +716,14 @@ def handle(request: dict) -> None:
                 STATE["cwd"] = new_cwd
                 reset_session()  # sessions are tied to a folder
                 add_history("system", f"Рабочая папка: {new_cwd.replace(str(HOME), '~')} · новая сессия")
+        if "skill" in request:
+            wanted = request.get("skill")
+            if wanted in (None, ""):
+                STATE["skill"] = None
+            elif wanted in {skill["name"] for skill in list_skills()}:
+                STATE["skill"] = wanted
+            else:
+                emit("error", message=f"Навык «{wanted}» не найден в ~/.claude/skills.")
         if request.get("mode") in MODES:
             STATE["mode"] = request["mode"]
         model = request.get("model")
