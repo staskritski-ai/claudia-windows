@@ -143,6 +143,10 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:hsl(calc(va
 .pill.cost.bump .val{animation:bump .6s ease}
 @keyframes bump{30%{transform:scale(1.18);text-shadow:0 0 12px currentColor}}
 .tools-badge{margin-left:6px;font-size:11px;padding:2px 7px;border-radius:999px}.tools-badge.yes{background:#1f5a32;color:#c9ffd9}.tools-badge.no{background:#5a1f1f;color:#ffd0d0}
+.sk-row{display:flex;gap:4px;align-items:stretch}.model-menu .sk-row>button:first-child{flex:1;min-width:0}
+.model-menu .sk-del{width:auto;flex:0 0 auto;padding:4px 10px;border-radius:10px}
+.sk-pre{white-space:pre-wrap;max-height:220px;overflow:auto;margin:4px 11px;padding:8px;border-radius:10px;background:#0006;color:#e9d6c9;font:11.5px ui-monospace,Menlo,monospace}
+.model-menu .sk-actions{display:flex;gap:8px;padding:6px 11px}.model-menu .sk-actions button{width:auto;justify-content:center}
 </style>
 </head>
 <body>
@@ -184,7 +188,7 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:hsl(calc(va
     <div class="pill"><span class="lbl">🧩 Навык</span><button id="skill" class="mode" title="Выбрать навык Claude Code">без навыка</button></div>
     <div class="pill cost" title="Сколько стоила текущая сессия. Обнуляется при новом диалоге (⌫) или смене папки."><span class="lbl">💰 Сессия</span><span id="session-cost" class="val">$0.000</span><span id="session-meta" class="sub">новая сессия</span></div>
     <div id="model-menu" class="model-menu" hidden></div>
-    <div id="skill-menu" class="model-menu" hidden></div>
+    <div id="skill-menu" class="model-menu" hidden><div id="skill-list"></div><div id="skill-preview" hidden></div></div>
   </div>
   <div id="messages" class="messages" aria-live="polite"></div>
   <div class="chips" id="chips"></div>
@@ -329,7 +333,7 @@ case 'tool_result':{const n=toolNodes[e.id];if(n){n.className='tool '+(e.is_erro
 case 'done':setBusy(false);if(current){if(mdTimer){clearTimeout(mdTimer);mdTimer=null;mdPending=false}flushMd();const meta=current.el.querySelector('.meta');if(meta&&e.cost!=null)meta.textContent=[modelName(e.model),costLabel(e.cost),e.duration?(e.duration/1000).toFixed(1)+' с':''].filter(Boolean).join(' · ');if(!current.el.querySelector('.body').childElementCount)current.el.remove()}current=null;mdPending=false;state.session_id=e.session_id||state.session_id;if(typeof e.session_cost==='number'){state.session_cost=e.session_cost;state.session_requests=e.session_requests}renderSession(e.cost!=null);setStatus(e.ok?'Готово':'Готово с ошибкой');Object.values(toolNodes).forEach(n=>{if(n.classList.contains('run'))n.className='tool err'});toolNodes={};break;
 case 'error':addMsg('error',e.message||'Ошибка');break;
 case 'transcript':$('talk').disabled=false;if(e.ok){$('prompt').value=($('prompt').value?$('prompt').value+' ':'')+e.text;autosize();send()}else setStatus(e.message||'Не расслышал речь');break;
-case 'catalog':if(Array.isArray(e.models)&&e.models.length)catalog=e.models;if(e.error)setStatus(e.error);renderModels();if(!$('catalog').hidden)renderCatalog();break;
+case 'skill_preview':showSkillPreview(e);break;case 'skill_result':$('skill-preview').hidden=true;setStatus(e.message);break;case 'catalog':if(Array.isArray(e.models)&&e.models.length)catalog=e.models;if(e.error)setStatus(e.error);renderModels();if(!$('catalog').hidden)renderCatalog();break;
 case 'key_saved':$('key-note').textContent=e.message;if(e.ok){$('key').value='';}break;
 case 'bridge_down':setBusy(false);addMsg('error','Мост Claude остановился. Отправьте сообщение ещё раз — он перезапустится.');break;
 }};
@@ -393,7 +397,12 @@ $('new-chat').onclick=()=>{if(busy&&!confirm('Клаудия ещё работа
 $('voice-toggle').onclick=()=>bridge({type:'set',voice:!state.voice});
 $('mode').onclick=$('settings-open').onclick=()=>{$('settings').hidden=false};
 $('settings-close').onclick=()=>{$('settings').hidden=true};
-function renderSkills(){const btn=$('skill');if(!btn)return;const list=state.skills||[];const cur=list.find(s=>s.name===state.skill);btn.textContent=cur?cur.name:'без навыка';btn.title=cur?(cur.description||cur.name):'Выбрать навык Claude Code';const rows=[{name:'',description:'без навыка'},...list];$('skill-menu').innerHTML=rows.map(s=>`<button type="button" data-name="${esc(s.name)}" class="${(s.name||'')===(state.skill||'')?'on':''}"><b>${esc(s.name||'Без навыка')}</b><span class="why">${esc(s.description||'')}</span></button>`).join('')+(list.length?'':`<div class="foot">Навыков пока нет. Положите папку с SKILL.md в ~/.claude/skills и откройте меню снова.</div>`);$('skill-menu').querySelectorAll('button').forEach(b=>b.onclick=e=>{e.stopPropagation();$('skill-menu').hidden=true;const n=b.dataset.name||null;if(n!==(state.skill||null))bridge({type:'set',skill:n})})}
+function renderSkills(){const btn=$('skill');if(!btn)return;const cat=state.skill_catalog||[];const mine=state.skills||[];const custom=mine.filter(s=>!cat.some(c=>c.name===s.name));const cur=mine.find(s=>s.name===state.skill)||cat.find(c=>c.name===state.skill);btn.textContent=cur?cur.name:'без навыка';btn.title=cur?(cur.description||cur.name):'Выбрать навык Claude Code';const items=[...cat.map(c=>({...c,inst:!!c.installed})),...custom.map(c=>({...c,inst:true,custom:true}))];const list=$('skill-list');list.innerHTML=`<div class="sk-row"><button type="button" class="${state.skill?'':'on'}" data-pick=""><b>Без навыка</b><span class="why">обычный режим Claude Code</span></button></div>`+items.map(s=>`<div class="sk-row"><button type="button" class="${state.skill===s.name?'on':''}" data-pick="${esc(s.name)}" data-inst="${s.inst?'1':'0'}"><b>${esc(s.name)}${s.inst?' ✓':''}${s.custom?' · свой':''}</b><span class="why">${esc(s.description||'')}</span></button>${s.inst?`<button type="button" class="sk-del" data-del="${esc(s.name)}" title="Удалить навык">🗑</button>`:`<button type="button" class="sk-del" data-get="${esc(s.name)}" title="Посмотреть и установить">⬇</button>`}</div>`).join('')+(items.length?'':'<div class="foot">Каталог пуст</div>');
+list.querySelectorAll('[data-pick]').forEach(b=>b.onclick=e=>{e.stopPropagation();if(b.dataset.inst==='0'){previewSkill(b.dataset.pick);return}$('skill-menu').hidden=true;const n=b.dataset.pick||null;if(n!==(state.skill||null))bridge({type:'set',skill:n})});
+list.querySelectorAll('[data-get]').forEach(b=>b.onclick=e=>{e.stopPropagation();previewSkill(b.dataset.get)});
+list.querySelectorAll('[data-del]').forEach(b=>b.onclick=e=>{e.stopPropagation();if(!b.dataset.armed){b.dataset.armed='1';b.textContent='Удалить?';return}bridge({type:'skill_remove',name:b.dataset.del})})}
+function previewSkill(name){$('skill-preview').hidden=true;setStatus('Загружаю описание навыка «'+name+'»…');bridge({type:'skill_preview',name})}
+function showSkillPreview(e){const box=$('skill-preview');box.hidden=false;if(e.error){box.innerHTML=`<div class="foot">${esc(e.error)}</div>`;return}box.innerHTML=`<div class="foot"><b>${esc(e.name)}</b> · ${e.files} файлов · ${esc(e.description||'')}</div><pre class="sk-pre">${esc(e.text)}</pre><div class="sk-actions"><button type="button" id="sk-install">Установить</button><button type="button" id="sk-cancel">Отмена</button></div>`;$('sk-install').onclick=ev=>{ev.stopPropagation();setStatus('Устанавливаю '+e.name+'…');bridge({type:'skill_install',name:e.name})};$('sk-cancel').onclick=ev=>{ev.stopPropagation();box.hidden=true}}
 $('skill').onclick=e=>{e.stopPropagation();$('model-menu').hidden=true;$('skill-menu').hidden=!$('skill-menu').hidden};
 document.addEventListener('click',e=>{if(!$('skill-menu').hidden&&!$('skill-menu').contains(e.target))$('skill-menu').hidden=true});
 $('model').onclick=e=>{e.stopPropagation();$('model-menu').hidden=!$('model-menu').hidden};

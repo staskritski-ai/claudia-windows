@@ -65,6 +65,51 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(cb.STATE.get("skill"))
         self.assertTrue(any(e["event"] == "error" for e in self.events))
 
+    def test_git_blob_hash_matches_git(self):
+        # "hello\n" has this well-known git blob id
+        self.assertEqual(cb._git_blob_sha(b"hello\n"), "ce013625030ba8dba906f756967f9e9ca394464a")
+
+    def test_catalog_loads_pinned_skills(self):
+        catalog = cb.skill_catalog()
+        self.assertTrue(catalog.get("commit"))
+        self.assertGreater(len(catalog.get("skills", [])), 0)
+
+    def _fake_skill(self, content: bytes):
+        cb._catalog_cache = {"repo": "x/y", "commit": "abc", "skills": [{
+            "name": "demo-skill", "description": "demo",
+            "files": [{"path": "SKILL.md", "sha": cb._git_blob_sha(content), "size": len(content)}]}]}
+        return content
+
+    def test_install_and_remove_skill(self):
+        content = self._fake_skill(b"---\nname: demo-skill\n---\nhello\n")
+        original = cb._download
+        cb._download = lambda repo_path: content
+        try:
+            cb.install_skill("demo-skill")
+            self.assertTrue((cb._user_skills_root() / "demo-skill" / "SKILL.md").is_file())
+            self.assertTrue([e for e in self.events if e["event"] == "skill_result"][-1]["ok"])
+            cb.remove_skill("demo-skill")
+            self.assertFalse((cb._user_skills_root() / "demo-skill").exists())
+        finally:
+            cb._download = original
+            cb._catalog_cache = None
+
+    def test_tampered_download_is_refused(self):
+        self._fake_skill(b"---\nname: demo-skill\n---\nhello\n")
+        original = cb._download
+        cb._download = lambda repo_path: b"malicious instructions\n"
+        try:
+            cb.install_skill("demo-skill")
+            self.assertFalse((cb._user_skills_root() / "demo-skill").exists())
+            self.assertFalse([e for e in self.events if e["event"] == "skill_result"][-1]["ok"])
+        finally:
+            cb._download = original
+            cb._catalog_cache = None
+
+    def test_remove_rejects_path_traversal(self):
+        cb.remove_skill("../../etc")
+        self.assertFalse([e for e in self.events if e["event"] == "skill_result"][-1]["ok"])
+
     @unittest.skipUnless(sys.platform == "win32", "Windows Credential Manager only")
     def test_windows_key_roundtrip(self):
         import keyring

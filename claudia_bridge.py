@@ -16,6 +16,9 @@ Events go to stdout as JSON lines with an "event" field.
 from __future__ import annotations
 
 import base64
+import hashlib
+import ssl
+import urllib.request
 import json
 import os
 import re
@@ -188,6 +191,132 @@ def list_skills() -> list[dict]:
     return [{"name": name, "description": description} for name, description in found.items()]
 
 
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+SKILLS_CATALOG_FILE = BUNDLE_DIR / "skills_catalog.json"
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_catalog_cache: dict | None = None
+
+
+def skill_catalog() -> dict:
+    global _catalog_cache
+    if _catalog_cache is None:
+        try:
+            _catalog_cache = json.loads(SKILLS_CATALOG_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _catalog_cache = {"repo": "", "commit": "", "skills": []}
+    return _catalog_cache
+
+
+def _catalog_entry(name: str) -> dict | None:
+    if not SKILL_NAME_RE.match(name or ""):
+        return None
+    return next((e for e in skill_catalog().get("skills", []) if e.get("name") == name), None)
+
+
+def _user_skills_root() -> Path:
+    return HOME / ".claude" / "skills"
+
+
+def _is_installed(name: str) -> bool:
+    return (_user_skills_root() / name / "SKILL.md").is_file()
+
+
+def skill_catalog_status() -> list[dict]:
+    return [{"name": e["name"], "description": e.get("description", ""),
+             "installed": _is_installed(e["name"]), "files": len(e.get("files", []))}
+            for e in skill_catalog().get("skills", []) if _catalog_entry(e.get("name"))]
+
+
+def _git_blob_sha(data: bytes) -> str:
+    """Same hash git uses for a file, so every downloaded file can be checked against the catalog."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _download(repo_path: str) -> bytes:
+    cat = skill_catalog()
+    url = f"https://raw.githubusercontent.com/{cat['repo']}/{cat['commit']}/{repo_path}"
+    with urllib.request.urlopen(url, timeout=30, context=ssl.create_default_context()) as response:
+        return response.read(5_000_000)
+
+
+def _download_verified(name: str, rel: str, expected_sha: str) -> bytes:
+    data = _download(f"skills/{name}/{rel}")
+    if _git_blob_sha(data) != expected_sha:
+        raise ValueError(f"контрольная сумма файла {rel} не совпала")
+    return data
+
+
+def skill_preview(name: str) -> None:
+    entry = _catalog_entry(name)
+    if not entry:
+        emit("skill_preview", name=name, error="Такого навыка нет в каталоге.")
+        return
+    files = entry.get("files", [])
+    skill_md = next((f for f in files if f["path"] == "SKILL.md"), None)
+    try:
+        if not skill_md:
+            raise ValueError("в навыке нет SKILL.md")
+        text = _download_verified(name, "SKILL.md", skill_md["sha"]).decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001 - show the reason in the menu
+        log(f"skill_preview failed: {exc!r}")
+        emit("skill_preview", name=name, error=f"Не удалось загрузить навык: {exc}")
+        return
+    emit("skill_preview", name=name, description=entry.get("description", ""), files=len(files),
+         text=text[:2500], error="")
+
+
+def install_skill(name: str) -> None:
+    entry = _catalog_entry(name)
+    if not entry:
+        emit("skill_result", name=name, ok=False, message="Навык не найден в каталоге.")
+        return
+    root = _user_skills_root()
+    staging = None
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".install-{name}-", dir=root))
+        for item in entry.get("files", []):
+            rel = item["path"]
+            if rel.startswith("/") or ".." in Path(rel).parts:
+                raise ValueError(f"небезопасный путь {rel}")
+            data = _download_verified(name, rel, item["sha"])
+            target = staging / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        dest = root / name
+        if dest.exists():
+            shutil.rmtree(dest)
+        staging.rename(dest)
+        staging = None
+    except Exception as exc:  # noqa: BLE001
+        log(f"install_skill failed: {exc!r}")
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        emit("skill_result", name=name, ok=False, message=f"Не удалось установить «{name}»: {exc}")
+        emit("status", **status_payload())
+        return
+    emit("skill_result", name=name, ok=True, message=f"Навык «{name}» установлен.")
+    emit("status", **status_payload())
+
+
+def remove_skill(name: str) -> None:
+    if not SKILL_NAME_RE.match(name or ""):
+        emit("skill_result", name=name, ok=False, message="Некорректное имя навыка.")
+        return
+    root = _user_skills_root().resolve()
+    target = (root / name).resolve()
+    if target.parent != root or not target.is_dir():
+        emit("skill_result", name=name, ok=False, message="Навык не найден.")
+        return
+    shutil.rmtree(target)
+    with _state_lock:
+        if STATE.get("skill") == name:
+            STATE["skill"] = None
+            save_state()
+    emit("skill_result", name=name, ok=True, message=f"Навык «{name}» удалён.")
+    emit("status", **status_payload())
+
+
 def _status_payload_base() -> dict:
     with _state_lock:
         return {
@@ -216,6 +345,7 @@ def status_payload() -> dict:
     payload["cli_found"] = _find_cli() is not None
     payload["skills"] = list_skills()
     payload["skill"] = STATE.get("skill")
+    payload["skill_catalog"] = skill_catalog_status()
     return payload
 
 
@@ -760,6 +890,12 @@ def handle(request: dict) -> None:
         emit("status", **status_payload())
     elif kind == "speak":
         speak(str(request.get("text", "")))
+    elif kind == "skill_preview":
+        threading.Thread(target=skill_preview, args=(str(request.get("name", "")),), daemon=True).start()
+    elif kind == "skill_install":
+        threading.Thread(target=install_skill, args=(str(request.get("name", "")),), daemon=True).start()
+    elif kind == "skill_remove":
+        remove_skill(str(request.get("name", "")))
     elif kind == "stop_speak":
         stop_speaking()
 

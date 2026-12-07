@@ -18,7 +18,7 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Build Claudia.exe
-        run: python -m PyInstaller --noconsole --onefile --name Claudia --add-data "index.html;." app.py
+        run: python -m PyInstaller --noconsole --onefile --name Claudia --add-data "index.html;." --add-data "skills_catalog.json;." app.py
       - uses: actions/upload-artifact@v4
         with:
           name: Claudia-windows
