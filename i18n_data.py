@@ -160,4 +160,6 @@ ENTRIES = [
  ("Зелёная", "Green", "Verde"),
  ("Золотая", "Golden", "Dorada"),
  ("Красная", "Red", "Roja"),
+ ("Твой лёгкий помощник в новую реальность", "Your light assistant for the new reality", "Tu asistente ligero para la nueva realidad"),
+ ("Войти", "Enter", "Entrar"),
 ]

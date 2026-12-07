@@ -59,5 +59,6 @@ function setLang(lang){
   try{localStorage.setItem('claudia-lang',lang)}catch{}
   document.documentElement.lang=lang;
   const sel=$('lang-select');if(sel)sel.value=lang;
+  document.querySelectorAll('#lang-switch button').forEach(b=>b.classList.toggle('on',b.dataset.lang===lang));
   translateDOM(document.body);
 }
