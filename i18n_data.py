@@ -162,4 +162,10 @@ ENTRIES = [
  ("Красная", "Red", "Roja"),
  ("Твой лёгкий помощник в новую реальность", "Your light assistant for the new reality", "Tu asistente ligero para la nueva realidad"),
  ("Войти", "Enter", "Entrar"),
+ ("Ключ хранится в защищённом хранилище системы.", "The key is stored in the system's secure storage.", "La clave se guarda en el almacén seguro del sistema."),
+ ("Ключ OpenRouter сохранён в Диспетчере учётных данных Windows.", "OpenRouter key saved in Windows Credential Manager.", "Clave de OpenRouter guardada en el Administrador de credenciales de Windows."),
+ ("{n} запрос · {id}", "{n} request · {id}", "{n} petición · {id}"),
+ ("{n} запроса · {id}", "{n} requests · {id}", "{n} peticiones · {id}"),
+ ("{n} запросов · {id}", "{n} requests · {id}", "{n} peticiones · {id}"),
+ ("Клаудия", "Claudia", "Claudia"),
 ]

@@ -39,7 +39,6 @@ _NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
 EVENT_SINK = None  # set by the window host; when None, events go to stdout
 
 HOME = Path.home()
-CLAUDE = Path(shutil.which("claude") or shutil.which("claude.exe") or HOME / ".local" / "bin" / ("claude.exe" if IS_WINDOWS else "claude"))
 STATE_DIR = HOME / ".local" / "share" / "claudia"
 STATE_FILE = STATE_DIR / "state.json"
 KEYCHAIN_SERVICE = "Claude Code OpenRouter"
@@ -342,6 +341,7 @@ def _status_payload_base() -> dict:
 def status_payload() -> dict:
     payload = _status_payload_base()
     payload["version"] = APP_VERSION
+    payload["windows"] = IS_WINDOWS
     payload["cli_found"] = _find_cli() is not None
     payload["skills"] = list_skills()
     payload["skill"] = STATE.get("skill")
@@ -516,7 +516,7 @@ def save_key(key: object) -> None:
 
 
 # CLI lookup at call time: the app may start before Claude Code is installed.
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
 CLI_HINT = ("Не найден Claude Code CLI. Установите его по инструкции Anthropic для вашей системы "
             "и перезапустите приложение.")
 
@@ -699,7 +699,7 @@ def run_claude(text: str, files: list[str]) -> None:
                 session_id = STATE.get("session_id")
             emit("done", ok=False, text=reply, session_id=session_id)
     except OSError as exc:
-        emit("error", message=f"Не удалось запустить Claude Code ({CLAUDE}): {exc}")
+        emit("error", message=f"Не удалось запустить Claude Code ({cli}): {exc}")
         emit("done", ok=False)
     finally:
         with _proc_lock:
@@ -734,11 +734,55 @@ def stop_claude() -> None:
 
 # ---------------------------------------------------------------- voice
 
-def _speech_text(text: str) -> str:
-    text = re.sub(r"```[\s\S]*?```", " (код в окне) ", text)
+_SPOKEN = {"ru": ("(код в окне)", "ссылка"), "en": ("(code in the window)", "link"), "es": ("(código en la ventana)", "enlace")}
+_MAC_LOCALE = {"ru": ("ru_",), "en": ("en_US", "en_GB"), "es": ("es_ES", "es_MX", "es_")}
+_mac_voices: list[tuple[str, str]] | None = None
+_MAC_PREFERRED = ("Samantha", "Alex", "Milena", "Monica", "Paulina", "Jorge", "Daniel", "Karen", "Yuri", "Juan", "Diego", "Eddy")
+
+
+def _mac_voice(lang: str) -> list[str]:
+    """`-v NAME` args for an installed macOS voice of this language; empty list means system default."""
+    global _mac_voices
+    if _mac_voices is None:
+        _mac_voices = []
+        try:
+            out = subprocess.run(["/usr/bin/say", "-v", "?"], capture_output=True, text=True, timeout=10).stdout
+            for line in out.splitlines():
+                head = line.split("#")[0].split()
+                if len(head) >= 2:
+                    _mac_voices.append((" ".join(head[:-1]), head[-1]))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    matches = [name for prefix in _MAC_LOCALE.get(lang, ()) for name, locale in _mac_voices if locale.startswith(prefix)]
+    if not matches:
+        return []
+    # Several novelty voices share en_US, so prefer the ordinary speaking ones.
+    for preferred in _MAC_PREFERRED:
+        for name in matches:
+            if name.split(" (")[0] == preferred:
+                return ["-v", name]
+    return ["-v", matches[0]]
+_WIN_CULTURE = {"ru": "ru-RU", "en": "en-US", "es": "es-ES"}
+
+
+def _detect_lang(text: str) -> str:
+    """Pick a voice by the language of the text itself (the reply language, not the UI language)."""
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return "en"
+    if sum("\u0400" <= c <= "\u04ff" for c in letters) / len(letters) > 0.3:
+        return "ru"
+    if re.search(r"[¿¡ñáéíóú]", text, re.I) and re.search(r"\b(el|la|los|las|de|que|y|en|un|una|es|para|con)\b", text, re.I):
+        return "es"
+    return "en"
+
+
+def _speech_text(text: str, lang: str = "ru") -> str:
+    code_word, link_word = _SPOKEN.get(lang, _SPOKEN["en"])
+    text = re.sub(r"```[\s\S]*?```", f" {code_word} ", text)
     text = re.sub(r"`([^`]+)`", r"\1", text)
     text = re.sub(r"[*_#>|]+", " ", text)
-    text = re.sub(r"https?://\S+", " ссылка ", text)
+    text = re.sub(r"https?://\S+", f" {link_word} ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:1500]
 
@@ -747,7 +791,7 @@ _WIN_TTS = (
     "Add-Type -AssemblyName System.Speech; "
     "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
     "$s.Rate = 2; "
-    "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq 'ru-RU' } | Select-Object -First 1; "
+    "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq $env:CLAUDIA_TTS_CULTURE } | Select-Object -First 1; "
     "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
     "$t = [IO.File]::ReadAllText($env:CLAUDIA_TTS_FILE, [Text.Encoding]::UTF8); "
     "Remove-Item -LiteralPath $env:CLAUDIA_TTS_FILE; "
@@ -755,26 +799,27 @@ _WIN_TTS = (
 )
 
 
-def _start_speaker(spoken: str) -> subprocess.Popen:
+def _start_speaker(spoken: str, lang: str = "ru") -> subprocess.Popen:
     if not IS_WINDOWS:
-        return subprocess.Popen(["/usr/bin/say", "-v", "Milena", "-r", "195", spoken],
+        return subprocess.Popen(["/usr/bin/say", *_mac_voice(lang), "-r", "195", spoken],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     fd, path = tempfile.mkstemp(suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(spoken)
     return subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", _WIN_TTS],
-                            env={**os.environ, "CLAUDIA_TTS_FILE": path},
+                            env={**os.environ, "CLAUDIA_TTS_FILE": path, "CLAUDIA_TTS_CULTURE": _WIN_CULTURE.get(lang, "en-US")},
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
 
 
 def speak(text: str) -> None:
     global _speaker
     stop_speaking()
-    spoken = _speech_text(text)
+    lang = _detect_lang(text)
+    spoken = _speech_text(text, lang)
     if not spoken:
         return
     try:
-        _speaker = _start_speaker(spoken)
+        _speaker = _start_speaker(spoken, lang)
     except OSError as exc:
         log(f"say failed: {exc}")
 

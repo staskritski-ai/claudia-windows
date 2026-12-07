@@ -34,7 +34,8 @@ class BridgeTests(unittest.TestCase):
     def test_status_reports_version_and_cli(self):
         cb.handle({"type": "status"})
         status = [e for e in self.events if e["event"] == "status"][-1]
-        self.assertEqual(status["version"], "2.0")
+        self.assertEqual(status["version"], "2.1")
+        self.assertIn("windows", status)
         self.assertIn("cli_found", status)
         self.assertIn("key_configured", status)
 
@@ -64,6 +65,17 @@ class BridgeTests(unittest.TestCase):
         cb.handle({"type": "set", "skill": "no-such-skill"})
         self.assertIsNone(cb.STATE.get("skill"))
         self.assertTrue(any(e["event"] == "error" for e in self.events))
+
+    def test_voice_language_follows_text(self):
+        self.assertEqual(cb._detect_lang("Привет, как дела? Всё готово."), "ru")
+        self.assertEqual(cb._detect_lang("Hello, the files are ready."), "en")
+        self.assertEqual(cb._detect_lang("Hola, ¿qué tal? Los archivos están listos para el envío."), "es")
+        self.assertEqual(cb._detect_lang("12345 ..."), "en")
+
+    def test_speech_text_uses_language_words(self):
+        self.assertIn("link", cb._speech_text("see https://example.com now", "en"))
+        self.assertIn("ссылка", cb._speech_text("смотри https://example.com", "ru"))
+        self.assertNotIn("```", cb._speech_text("a ```code``` b", "es"))
 
     def test_git_blob_hash_matches_git(self):
         # "hello\n" has this well-known git blob id

@@ -61,8 +61,37 @@ def on_closed() -> None:
     cb.stop_speaking()
 
 
+def selftest(report_path: str) -> int:
+    """Run inside the built exe (no window): checks bundled files and the key store, writes a JSON report."""
+    import traceback
+    report = {"version": cb.APP_VERSION, "frozen": bool(getattr(sys, "frozen", False)), "checks": {}}
+    ok = True
+    for name in ("index.html", "skills_catalog.json"):
+        found = (BASE / name).is_file()
+        report["checks"][name] = found
+        ok &= found
+    try:
+        import keyring
+        cb.KEYCHAIN_SERVICE = "Claudia selftest"
+        probe = "sk-or-selftest-0000"
+        cb._native_write(probe)
+        round_trip = cb._native_read() == probe
+        keyring.delete_password(cb.KEYCHAIN_SERVICE, cb._account())
+        report["checks"]["key_store_roundtrip"] = round_trip
+        report["checks"]["keyring_backend"] = type(keyring.get_keyring()).__name__
+        ok &= round_trip
+    except Exception:  # noqa: BLE001 - the report must say what failed
+        report["checks"]["key_store_roundtrip"] = False
+        report["error"] = traceback.format_exc()
+        ok = False
+    Path(report_path).write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    return 0 if ok else 1
+
+
 def main() -> None:
     global window
+    if len(sys.argv) >= 3 and sys.argv[1] == "--selftest":
+        sys.exit(selftest(sys.argv[2]))
     cb.EVENT_SINK = push
     cb.heal_state()
     threading.Thread(target=worker, daemon=True).start()

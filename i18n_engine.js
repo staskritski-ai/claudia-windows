@@ -39,9 +39,11 @@ function i18nEl(el){
     rec[a]={orig:base,applied:out};
   }
 }
+// Never translate what the user typed or what the model wrote, and keep big answers out of the walk.
+const I18N_SKIP='.msg.user,.msg.assistant .body,.tool-out,.sk-pre,pre,code,textarea,script,style';
 function translateDOM(root){
   if(!root)return;
-  const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT|NodeFilter.SHOW_ELEMENT);
+  const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT|NodeFilter.SHOW_ELEMENT,{acceptNode:n=>n.nodeType===1&&n.matches(I18N_SKIP)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});
   let n;
   while((n=walker.nextNode())){
     if(n.nodeType===3){
