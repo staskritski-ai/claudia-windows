@@ -142,8 +142,6 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:hsl(calc(va
 .pill.cost .sub{color:hsl(calc(var(--h) + 8deg) 35% 62%);font-size:11.5px;white-space:nowrap}
 .pill.cost.bump .val{animation:bump .6s ease}
 @keyframes bump{30%{transform:scale(1.18);text-shadow:0 0 12px currentColor}}
-#skill{background:transparent;color:inherit;border:0;font:inherit;max-width:180px;outline:none}
-#skill option{color:#222}
 .tools-badge{margin-left:6px;font-size:11px;padding:2px 7px;border-radius:999px}.tools-badge.yes{background:#1f5a32;color:#c9ffd9}.tools-badge.no{background:#5a1f1f;color:#ffd0d0}
 </style>
 </head>
@@ -183,9 +181,10 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:hsl(calc(va
     <div class="pill"><span class="lbl">📁 Папка</span><button id="cwd" title="Сменить рабочую папку">~/Desktop</button></div>
     <div class="pill"><span class="lbl">🛡 Режим</span><button id="mode" class="mode" title="Режим разрешений">авто</button></div>
     <div class="pill"><span class="lbl">🧠 Модель</span><button id="model" class="mode" title="Сменить модель — дешевле или умнее">Opus 5.5</button><span id="tools" class="tools-badge"></span></div>
-    <div class="pill"><span class="lbl">🧩 Навык</span><select id="skill" title="Навык Claude Code (необязательно)"></select></div>
+    <div class="pill"><span class="lbl">🧩 Навык</span><button id="skill" class="mode" title="Выбрать навык Claude Code">без навыка</button></div>
     <div class="pill cost" title="Сколько стоила текущая сессия. Обнуляется при новом диалоге (⌫) или смене папки."><span class="lbl">💰 Сессия</span><span id="session-cost" class="val">$0.000</span><span id="session-meta" class="sub">новая сессия</span></div>
     <div id="model-menu" class="model-menu" hidden></div>
+    <div id="skill-menu" class="model-menu" hidden></div>
   </div>
   <div id="messages" class="messages" aria-live="polite"></div>
   <div class="chips" id="chips"></div>
@@ -394,8 +393,9 @@ $('new-chat').onclick=()=>{if(busy&&!confirm('Клаудия ещё работа
 $('voice-toggle').onclick=()=>bridge({type:'set',voice:!state.voice});
 $('mode').onclick=$('settings-open').onclick=()=>{$('settings').hidden=false};
 $('settings-close').onclick=()=>{$('settings').hidden=true};
-function renderSkills(){const sel=$('skill');if(!sel)return;const list=state.skills||[];sel.innerHTML='<option value="">без навыка</option>'+list.map(s=>`<option value="${esc(s.name)}" title="${esc(s.description)}">${esc(s.name)}</option>`).join('');sel.value=state.skill||''}
-$('skill').onchange=()=>bridge({type:'set',skill:$('skill').value||null});
+function renderSkills(){const btn=$('skill');if(!btn)return;const list=state.skills||[];const cur=list.find(s=>s.name===state.skill);btn.textContent=cur?cur.name:'без навыка';btn.title=cur?(cur.description||cur.name):'Выбрать навык Claude Code';const rows=[{name:'',description:'без навыка'},...list];$('skill-menu').innerHTML=rows.map(s=>`<button type="button" data-name="${esc(s.name)}" class="${(s.name||'')===(state.skill||'')?'on':''}"><b>${esc(s.name||'Без навыка')}</b><span class="why">${esc(s.description||'')}</span></button>`).join('')+(list.length?'':`<div class="foot">Навыков пока нет. Положите папку с SKILL.md в ~/.claude/skills и откройте меню снова.</div>`);$('skill-menu').querySelectorAll('button').forEach(b=>b.onclick=e=>{e.stopPropagation();$('skill-menu').hidden=true;const n=b.dataset.name||null;if(n!==(state.skill||null))bridge({type:'set',skill:n})})}
+$('skill').onclick=e=>{e.stopPropagation();$('model-menu').hidden=true;$('skill-menu').hidden=!$('skill-menu').hidden};
+document.addEventListener('click',e=>{if(!$('skill-menu').hidden&&!$('skill-menu').contains(e.target))$('skill-menu').hidden=true});
 $('model').onclick=e=>{e.stopPropagation();$('model-menu').hidden=!$('model-menu').hidden};
 document.addEventListener('click',e=>{if(!$('model-menu').hidden&&!$('model-menu').contains(e.target))$('model-menu').hidden=true});
 $('settings-save').onclick=()=>{bridge({type:'set',mode:$('mode-select').value,model:$('model-select').value});const k=$('key').value.trim();if(k)bridge({type:'save_key',key:k});else $('settings').hidden=true};
