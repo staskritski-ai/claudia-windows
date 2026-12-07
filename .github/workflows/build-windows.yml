@@ -15,6 +15,8 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: python -m pip install -r requirements.txt pyinstaller
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
       - name: Build Claudia.exe
         run: python -m PyInstaller --noconsole --onefile --name Claudia --add-data "index.html;." app.py
       - uses: actions/upload-artifact@v4

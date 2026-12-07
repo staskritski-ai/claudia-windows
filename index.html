@@ -330,7 +330,7 @@ case 'catalog':if(Array.isArray(e.models)&&e.models.length)catalog=e.models;if(e
 case 'key_saved':$('key-note').textContent=e.message;if(e.ok){$('key').value='';}break;
 case 'bridge_down':setBusy(false);addMsg('error','Мост Claude остановился. Отправьте сообщение ещё раз — он перезапустится.');break;
 }};
-function applyStatus(s){const first=!ready;ready=true;state={...state,...s};if(typeof s.hue==='number'){applyHue(s.hue,false);try{localStorage.setItem('claudia-hue',String(s.hue))}catch{}}$('cwd').textContent=short(state.cwd);$('cwd').title=state.cwd;$('mode').textContent=MODE_LABEL[state.mode]||state.mode;$('mode-select').value=state.mode;
+function applyStatus(s){const first=!ready;ready=true;state={...state,...s};if(s.cli_found===false)setStatus('Не найден Claude Code CLI: установите его по инструкции Anthropic и перезапустите приложение');if(typeof s.hue==='number'){applyHue(s.hue,false);try{localStorage.setItem('claudia-hue',String(s.hue))}catch{}}$('cwd').textContent=short(state.cwd);$('cwd').title=state.cwd;$('mode').textContent=MODE_LABEL[state.mode]||state.mode;$('mode-select').value=state.mode;
 $('voice-toggle').setAttribute('aria-pressed',String(!!state.voice));$('voice-toggle').textContent=state.voice?'🔊':'🔇';$('voice-toggle').title=state.voice?'Озвучка ответов включена':'Озвучка ответов выключена';
 $('key-note').textContent=state.key_configured?'Ключ OpenRouter сохранён в Связке ключей macOS.':'Ключ OpenRouter не найден — вставьте его сюда.';
 renderSession();renderModels();$('splash-status').textContent=state.key_configured?'Системы готовы · Claude Code на связи':'Нужен ключ OpenRouter · откройте ⚙ после входа';

@@ -157,7 +157,7 @@ def heal_state() -> None:
         log(f"state heal skipped: {exc}")
 
 
-def status_payload() -> dict:
+def _status_payload_base() -> dict:
     with _state_lock:
         return {
             "cwd": STATE["cwd"],
@@ -178,6 +178,13 @@ def status_payload() -> dict:
 
 
 # ---------------------------------------------------------------- OpenRouter model catalog
+
+def status_payload() -> dict:
+    payload = _status_payload_base()
+    payload["version"] = APP_VERSION
+    payload["cli_found"] = _find_cli() is not None
+    return payload
+
 
 def _per_million(value) -> float | None:
     try:
@@ -305,12 +312,29 @@ def _account() -> str:
     return os.environ.get("USERNAME") or os.environ.get("USER", "")
 
 
-def read_key() -> str:
-    # Windows Credential Manager via the keyring package (macOS Keychain on a Mac).
-    try:
+def _native_read() -> str:
+    if IS_WINDOWS:
         import keyring
-        key = (keyring.get_password(KEYCHAIN_SERVICE, _account()) or "").strip()
-    except Exception as exc:  # noqa: BLE001 - a missing keyring means "no key yet"
+        return (keyring.get_password(KEYCHAIN_SERVICE, _account()) or "").strip()
+    result = subprocess.run(["/usr/bin/security", "find-generic-password", "-a", _account(), "-s", KEYCHAIN_SERVICE, "-w"],
+                            capture_output=True, text=True, timeout=10)
+    return result.stdout.strip()
+
+
+def _native_write(key: str) -> None:
+    if IS_WINDOWS:
+        import keyring
+        keyring.set_password(KEYCHAIN_SERVICE, _account(), key)
+        return
+    # Secret goes through stdin of `security -i`, never through argv.
+    command = f'add-generic-password -U -a "{_account()}" -s "{KEYCHAIN_SERVICE}" -l "{KEYCHAIN_SERVICE}" -w "{key}"\n'
+    subprocess.run(["/usr/bin/security", "-i"], input=command, capture_output=True, text=True, timeout=15, check=True)
+
+
+def read_key() -> str:
+    try:
+        key = _native_read()
+    except Exception as exc:  # noqa: BLE001 - missing store means "no key yet"
         log(f"read_key failed: {exc!r}")
         return ""
     return key if key.startswith("sk-or-") else ""
@@ -321,12 +345,31 @@ def save_key(key: object) -> None:
         emit("key_saved", ok=False, message="Ключ OpenRouter должен начинаться с sk-or- и не содержать пробелов.")
         return
     try:
-        import keyring
-        keyring.set_password(KEYCHAIN_SERVICE, _account(), key.strip())
+        _native_write(key.strip())
     except Exception as exc:  # noqa: BLE001
         log(f"save_key failed: {exc!r}")
     ok = bool(read_key())
     emit("key_saved", ok=ok, message="Ключ сохранён." if ok else "Не удалось сохранить ключ.")
+
+
+# CLI lookup at call time: the app may start before Claude Code is installed.
+APP_VERSION = "2.0"
+CLI_HINT = ("Не найден Claude Code CLI. Установите его по инструкции Anthropic для вашей системы "
+            "и перезапустите приложение.")
+
+
+def _find_cli() -> str | None:
+    found = shutil.which("claude") or shutil.which("claude.exe")
+    if found:
+        return found
+    names = ["claude.exe"] if IS_WINDOWS else ["claude"]
+    candidates = [HOME / ".local" / "bin" / name for name in names]
+    if not IS_WINDOWS:
+        candidates += [Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude")]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 # ---------------------------------------------------------------- claude
@@ -354,6 +397,11 @@ def _result_text(content) -> str:
 
 def run_claude(text: str, files: list[str]) -> None:
     global _proc
+    cli = _find_cli()
+    if not cli:
+        emit("error", message=CLI_HINT)
+        emit("done", ok=False)
+        return
     key = read_key()
     if not key:
         emit("error", message="Нет ключа OpenRouter. Откройте настройки (⚙) и вставьте ключ sk-or-…")
@@ -379,7 +427,7 @@ def run_claude(text: str, files: list[str]) -> None:
         prompt = (prompt or "Посмотри прикреплённые файлы.") + "\n\nПрикреплённые файлы:\n" + "\n".join(f"- {p}" for p in clean_files)
     add_history("user", text.strip() or "(файлы)", files=[Path(p).name for p in clean_files])
 
-    command = [str(CLAUDE), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    command = [cli, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                "--permission-mode", mode, "--model", model]
     if session_id:
         command += ["--resume", session_id]
@@ -391,6 +439,8 @@ def run_claude(text: str, files: list[str]) -> None:
            "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
            "ANTHROPIC_AUTH_TOKEN": key,
            "ANTHROPIC_API_KEY": ""}
+    if not IS_WINDOWS:  # Finder-launched apps get a minimal PATH
+        env["PATH"] = f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "/usr/bin:/bin")
     log(f"run claude in {cwd} mode={mode} model={model} resume={bool(session_id)}")
     emit("start", model=model)
     reply_parts: list[str] = []
