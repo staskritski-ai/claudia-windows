@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""JSON-lines bridge between the Клаудия window and the Claude Code CLI.
+
+Requests (one JSON object per line on stdin):
+  {"type": "status"}
+  {"type": "send", "text": "...", "files": ["/path", ...]}
+  {"type": "stop"}
+  {"type": "new"}
+  {"type": "set", "cwd": "...", "mode": "auto", "voice": true}
+  {"type": "save_key", "key": "sk-or-..."}
+  {"type": "transcribe", "audio": "<base64>", "mime": "audio/mp4"}
+  {"type": "speak", "text": "..."} / {"type": "stop_speak"}
+
+Events go to stdout as JSON lines with an "event" field.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+IS_WINDOWS = sys.platform == "win32"
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
+_POPEN_GROUP = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS
+                else {"start_new_session": True})
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
+EVENT_SINK = None  # set by the window host; when None, events go to stdout
+
+HOME = Path.home()
+CLAUDE = Path(shutil.which("claude") or shutil.which("claude.exe") or HOME / ".local" / "bin" / ("claude.exe" if IS_WINDOWS else "claude"))
+STATE_DIR = HOME / ".local" / "share" / "claudia"
+STATE_FILE = STATE_DIR / "state.json"
+KEYCHAIN_SERVICE = "Claude Code OpenRouter"
+MODES = {"plan", "acceptEdits", "auto", "bypassPermissions"}
+MAX_HISTORY = 80
+# OpenRouter model ids offered in the window (prices: $ per 1M input / output tokens, Dec 2026).
+MODELS = [
+    {"id": "anthropic/claude-haiku-5.5", "name": "Haiku 5.5", "price": "0.10 / 0.50", "note": "самая экономная"},
+    {"id": "anthropic/claude-sonnet-5.5", "name": "Sonnet 5.5", "price": "2 / 10", "note": "баланс цены и качества"},
+    {"id": "anthropic/claude-opus-5.5", "name": "Opus 5.5", "price": "4 / 20", "note": "сильная, по умолчанию"},
+    {"id": "anthropic/claude-fable-5.2", "name": "Fable 5.2", "price": "8 / 40", "note": "максимум качества"},
+    {"id": "deepseek/deepseek-v4.1-flash-1017", "name": "DeepSeek Flash", "price": "0.02 / 0.20", "note": "эксперимент, не Claude"},
+]
+MODEL_IDS = {model["id"] for model in MODELS}
+DEFAULT_MODEL = "anthropic/claude-opus-5.5"
+MODEL_ID_RE = re.compile(r"^~?[A-Za-z0-9][\w.-]*/[\w.:~-]+$")
+CATALOG_FILE = STATE_DIR / "openrouter-models.json"
+CATALOG_URL = "https://openrouter.ai/api/v1/models"
+CATALOG_MAX_AGE = 12 * 3600
+_catalog: list[dict] = []
+_catalog_lock = threading.Lock()
+
+_out_lock = threading.Lock()
+_state_lock = threading.Lock()
+_proc: subprocess.Popen | None = None
+_proc_lock = threading.Lock()
+_speaker: subprocess.Popen | None = None
+_whisper = None
+
+
+def emit(event: str, **data) -> None:
+    line = json.dumps({"event": event, **data}, ensure_ascii=False)
+    if EVENT_SINK is not None:
+        EVENT_SINK(line)
+        return
+    with _out_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def log(message: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- state
+
+def _default_state() -> dict:
+    return {"cwd": str(HOME / "Desktop"), "mode": "auto", "voice": False, "hue": 18, "model": DEFAULT_MODEL, "session_id": None, "session_cost": 0.0, "session_requests": 0, "history": []}
+
+
+def load_state() -> dict:
+    state = _default_state()
+    try:
+        saved = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            state.update({k: v for k, v in saved.items() if k in state})
+    except (OSError, ValueError):
+        pass
+    if not Path(str(state["cwd"])).is_dir():
+        state["cwd"] = str(HOME / "Desktop")
+    if state["mode"] not in MODES:
+        state["mode"] = "auto"
+    if not isinstance(state["model"], str) or not MODEL_ID_RE.match(state["model"]):
+        state["model"] = DEFAULT_MODEL
+    if not isinstance(state["hue"], int) or not 0 <= state["hue"] < 360:
+        state["hue"] = 18
+    if not isinstance(state["session_cost"], (int, float)) or state["session_cost"] < 0:
+        state["session_cost"] = 0.0
+    if not isinstance(state["session_requests"], int) or state["session_requests"] < 0:
+        state["session_requests"] = 0
+    if not isinstance(state["history"], list):
+        state["history"] = []
+    return state
+
+
+STATE = load_state()
+
+
+def save_state() -> None:
+    with _state_lock:
+        STATE["history"] = STATE["history"][-MAX_HISTORY:]
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(STATE, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(STATE_FILE)
+
+
+def reset_session() -> None:
+    STATE["session_id"] = None
+    STATE["session_cost"] = 0.0
+    STATE["session_requests"] = 0
+
+
+def add_history(role: str, text: str, **extra) -> None:
+    with _state_lock:
+        STATE["history"].append({"role": role, "text": text, **extra})
+        del STATE["history"][:-MAX_HISTORY]
+    save_state()
+
+
+# The smoke test of this bridge left the user's saved state pointing at a model they
+# never picked; put the default back once, on the next start, and leave it alone after.
+_HEAL_FILE = STATE_DIR / ".healed"
+
+
+def heal_state() -> None:
+    try:
+        if _HEAL_FILE.exists():
+            return
+        _HEAL_FILE.write_text("1", encoding="utf-8")
+        if STATE.get("model") == "anthropic/claude-fable-5.2" and len(STATE.get("history", [])) <= 1:
+            STATE["model"] = DEFAULT_MODEL
+            STATE["history"] = []
+            save_state()
+            log("state healed: default model restored")
+    except OSError as exc:
+        log(f"state heal skipped: {exc}")
+
+
+def status_payload() -> dict:
+    with _state_lock:
+        return {
+            "cwd": STATE["cwd"],
+            "mode": STATE["mode"],
+            "voice": bool(STATE["voice"]),
+            "hue": STATE["hue"],
+            "model": STATE["model"],
+            "model_info": model_info(STATE["model"]),
+            "models": MODELS,
+            "catalog_size": len(catalog_snapshot()),
+            "session_id": STATE["session_id"],
+            "session_cost": round(float(STATE["session_cost"]), 6),
+            "session_requests": STATE["session_requests"],
+            "history": list(STATE["history"][-MAX_HISTORY:]),
+            "key_configured": bool(read_key()),
+            "busy": _proc is not None and _proc.poll() is None,
+        }
+
+
+# ---------------------------------------------------------------- OpenRouter model catalog
+
+def _per_million(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(number * 1_000_000, 4) if number >= 0 else None
+
+
+def _price_label(prompt: float | None, completion: float | None) -> str:
+    if prompt is None or completion is None:
+        return "?"
+    if prompt == 0 and completion == 0:
+        return "бесплатно"
+    fmt = lambda v: f"{v:g}" if v >= 0.01 else f"{v:.3f}".rstrip("0")
+    return f"{fmt(prompt)} / {fmt(completion)}"
+
+
+def _normalize_catalog(raw: list) -> list[dict]:
+    models = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not MODEL_ID_RE.match(item["id"]):
+            continue
+        if item["id"].endswith(":batch"):
+            continue  # batch-only endpoints cannot answer an interactive chat
+        pricing = item.get("pricing") or {}
+        prompt, completion = _per_million(pricing.get("prompt")), _per_million(pricing.get("completion"))
+        params = item.get("supported_parameters") or []
+        models.append({
+            "id": item["id"],
+            "name": str(item.get("name") or item["id"])[:80],
+            "provider": item["id"].lstrip("~").split("/")[0],
+            "prompt": prompt,
+            "completion": completion,
+            "price": _price_label(prompt, completion),
+            "context": item.get("context_length") or 0,
+            "tools": "tools" in params,
+            "free": prompt == 0 and completion == 0,
+            "created": item.get("created") or 0,
+        })
+    models.sort(key=lambda m: (m["provider"] != "anthropic", m["name"].casefold()))
+    return models
+
+
+def _download_catalog() -> list:
+    from urllib.request import Request, urlopen
+    import ssl
+    try:
+        import certifi
+        context = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        context = ssl.create_default_context()
+    request = Request(CATALOG_URL, headers={"User-Agent": "Claudia/1.0", "Accept": "application/json"})
+    with urlopen(request, timeout=25, context=context) as response:
+        data = json.loads(response.read(20_000_000).decode("utf-8"))
+    raw = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not raw:
+        raise RuntimeError("OpenRouter вернул пустой список моделей")
+    return raw
+
+
+def load_catalog(force: bool = False) -> None:
+    """Load the model list from cache, refreshing from OpenRouter when stale or forced."""
+    global _catalog
+    cached: list = []
+    age = None
+    try:
+        payload = json.loads(CATALOG_FILE.read_text(encoding="utf-8"))
+        cached = payload.get("data", [])
+        age = time.time() - float(payload.get("fetched_at", 0))
+    except (OSError, ValueError, AttributeError):
+        pass
+    if cached:
+        with _catalog_lock:
+            _catalog = _normalize_catalog(cached)
+    error = None
+    if force or not cached or age is None or age > CATALOG_MAX_AGE:
+        try:
+            raw = _download_catalog()
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = CATALOG_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"fetched_at": time.time(), "data": raw}, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(CATALOG_FILE)
+            with _catalog_lock:
+                _catalog = _normalize_catalog(raw)
+            age = 0
+            log(f"model catalog refreshed: {len(_catalog)} models")
+        except Exception as exc:  # noqa: BLE001 - offline is fine, keep the cache
+            error = f"Не удалось обновить список моделей: {exc}"
+            log(error)
+    _CATALOG_READY.set()
+    emit("catalog", models=catalog_snapshot(), updated_ago=age, error=error)
+    emit("status", **status_payload())
+
+
+def model_info(model_id: str) -> dict:
+    for model in MODELS:
+        if model["id"] == model_id:
+            entry = next((m for m in catalog_snapshot() if m["id"] == model_id), {})
+            return {**entry, **model}
+    entry = next((m for m in catalog_snapshot() if m["id"] == model_id), None)
+    if entry:
+        return {**entry, "note": "из каталога OpenRouter"}
+    return {"id": model_id, "name": model_id.split("/")[-1], "price": "?", "note": ""}
+
+
+def is_known_model(model_id: object) -> bool:
+    if not isinstance(model_id, str) or not MODEL_ID_RE.match(model_id):
+        return False
+    return model_id in MODEL_IDS or any(m["id"] == model_id for m in catalog_snapshot())
+
+
+_CATALOG_READY = threading.Event()
+
+
+def catalog_snapshot() -> list[dict]:
+    """Point-in-time copy of the catalog, safe to read from any thread."""
+    with _catalog_lock:
+        return list(_catalog)
+
+
+# ---------------------------------------------------------------- key
+
+def _account() -> str:
+    return os.environ.get("USERNAME") or os.environ.get("USER", "")
+
+
+def read_key() -> str:
+    # Windows Credential Manager via the keyring package (macOS Keychain on a Mac).
+    try:
+        import keyring
+        key = (keyring.get_password(KEYCHAIN_SERVICE, _account()) or "").strip()
+    except Exception as exc:  # noqa: BLE001 - a missing keyring means "no key yet"
+        log(f"read_key failed: {exc!r}")
+        return ""
+    return key if key.startswith("sk-or-") else ""
+
+
+def save_key(key: object) -> None:
+    if not isinstance(key, str) or not key.strip().startswith("sk-or-") or any(c.isspace() or c in '"\\' for c in key.strip()):
+        emit("key_saved", ok=False, message="Ключ OpenRouter должен начинаться с sk-or- и не содержать пробелов.")
+        return
+    try:
+        import keyring
+        keyring.set_password(KEYCHAIN_SERVICE, _account(), key.strip())
+    except Exception as exc:  # noqa: BLE001
+        log(f"save_key failed: {exc!r}")
+    ok = bool(read_key())
+    emit("key_saved", ok=ok, message="Ключ сохранён." if ok else "Не удалось сохранить ключ.")
+
+
+# ---------------------------------------------------------------- claude
+
+def _tool_summary(name: str, data: dict) -> str:
+    if not isinstance(data, dict):
+        return ""
+    for key in ("command", "file_path", "path", "pattern", "url", "query", "description", "prompt"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            value = value.strip().replace("\n", " ")
+            if key == "file_path" or key == "path":
+                value = value.replace(str(HOME), "~")
+            return value[:160]
+    return ""
+
+
+def _result_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+    return ""
+
+
+def run_claude(text: str, files: list[str]) -> None:
+    global _proc
+    key = read_key()
+    if not key:
+        emit("error", message="Нет ключа OpenRouter. Откройте настройки (⚙) и вставьте ключ sk-or-…")
+        emit("done", ok=False)
+        return
+    with _state_lock:
+        cwd = STATE["cwd"]
+        mode = STATE["mode"]
+        model = STATE["model"]
+        session_id = STATE.get("session_id")
+        voice = bool(STATE["voice"])
+    prompt = text.strip()
+    add_dirs: list[str] = []
+    clean_files = []
+    for raw in files or []:
+        path = Path(str(raw)).expanduser()
+        if path.exists():
+            clean_files.append(str(path))
+            parent = str(path if path.is_dir() else path.parent)
+            if not parent.startswith(cwd) and parent not in add_dirs:
+                add_dirs.append(parent)
+    if clean_files:
+        prompt = (prompt or "Посмотри прикреплённые файлы.") + "\n\nПрикреплённые файлы:\n" + "\n".join(f"- {p}" for p in clean_files)
+    add_history("user", text.strip() or "(файлы)", files=[Path(p).name for p in clean_files])
+
+    command = [str(CLAUDE), "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+               "--permission-mode", mode, "--model", model]
+    if session_id:
+        command += ["--resume", session_id]
+    for directory in add_dirs:
+        command += ["--add-dir", directory]
+    command += ["--", prompt]
+
+    env = {**os.environ,
+           "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
+           "ANTHROPIC_AUTH_TOKEN": key,
+           "ANTHROPIC_API_KEY": ""}
+    log(f"run claude in {cwd} mode={mode} model={model} resume={bool(session_id)}")
+    emit("start", model=model)
+    reply_parts: list[str] = []
+    current: list[str] = []
+    tools: list[dict] = []
+    final = None
+    used_model = model
+    try:
+        with _proc_lock:
+            _proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, bufsize=1, **_POPEN_GROUP)
+        proc = _proc
+        stderr_lines: list[str] = []
+        threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True).start()
+        for line in proc.stdout:
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            kind = data.get("type")
+            top_level = data.get("parent_tool_use_id") is None
+            if kind == "system" and data.get("subtype") == "init":
+                with _state_lock:
+                    STATE["session_id"] = data.get("session_id") or STATE.get("session_id")
+                used_model = data.get("model") or used_model
+            elif kind == "stream_event" and top_level:
+                ev = data.get("event", {})
+                if ev.get("type") == "message_start":
+                    if current:
+                        reply_parts.append("".join(current))
+                        current = []
+                    emit("segment")
+                elif ev.get("type") == "content_block_delta":
+                    delta = ev.get("delta", {})
+                    if delta.get("type") == "text_delta" and delta.get("text"):
+                        current.append(delta["text"])
+                        emit("delta", text=delta["text"])
+            elif kind == "assistant":
+                for block in data.get("message", {}).get("content", []) or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tool = {"id": block.get("id"), "name": block.get("name", "?"),
+                                "summary": _tool_summary(block.get("name", ""), block.get("input", {})),
+                                "sub": not top_level}
+                        tools.append(tool)
+                        emit("tool", **tool)
+            elif kind == "user":
+                for block in data.get("message", {}).get("content", []) or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        text_result = _result_text(block.get("content")).strip()
+                        emit("tool_result", id=block.get("tool_use_id"), is_error=bool(block.get("is_error")),
+                             text=text_result[:600])
+            elif kind == "result":
+                final = data
+        proc.wait()
+        if current:
+            reply_parts.append("".join(current))
+        reply = "\n\n".join(part.strip() for part in reply_parts if part.strip())
+        if final is not None:
+            with _state_lock:
+                STATE["session_id"] = final.get("session_id") or STATE.get("session_id")
+                cost = final.get("total_cost_usd")
+                if isinstance(cost, (int, float)) and cost >= 0:
+                    STATE["session_cost"] = float(STATE["session_cost"]) + float(cost)
+                STATE["session_requests"] += 1
+                session_cost = STATE["session_cost"]
+                session_requests = STATE["session_requests"]
+            if final.get("is_error") or final.get("subtype") not in (None, "success"):
+                message = str(final.get("result") or final.get("subtype") or "ошибка")
+                emit("error", message=f"Claude Code: {message[:500]}")
+            if not reply and isinstance(final.get("result"), str):
+                reply = final["result"]
+                emit("delta", text=reply)
+            add_history("assistant", reply, tools=[{"name": t["name"], "summary": t["summary"]} for t in tools if not t["sub"]][:40],
+                        cost=cost, model=used_model)
+            emit("done", ok=not final.get("is_error"), text=reply, cost=cost, model=used_model,
+                 session_cost=round(session_cost, 6), session_requests=session_requests,
+                 duration=final.get("duration_ms"), session_id=STATE["session_id"])
+            if voice and reply:
+                speak(reply)
+        else:
+            stopped = proc.returncode in (-signal.SIGTERM, -_SIGKILL)
+            if reply:
+                add_history("assistant", reply + ("\n\n(остановлено)" if stopped else ""))
+            if stopped:
+                emit("error", message="Остановлено.")
+            else:
+                detail = "".join(stderr_lines).strip()[-600:]
+                emit("error", message=f"Claude Code завершился с кодом {proc.returncode}. {detail}")
+            with _state_lock:
+                session_id = STATE.get("session_id")
+            emit("done", ok=False, text=reply, session_id=session_id)
+    except OSError as exc:
+        emit("error", message=f"Не удалось запустить Claude Code ({CLAUDE}): {exc}")
+        emit("done", ok=False)
+    finally:
+        with _proc_lock:
+            _proc = None
+        save_state()
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    if IS_WINDOWS:
+        proc.terminate() if sig == signal.SIGTERM else proc.kill()
+    else:
+        os.killpg(proc.pid, sig)
+
+
+def stop_claude() -> None:
+    with _proc_lock:
+        proc = _proc
+    if proc and proc.poll() is None:
+        try:
+            _signal_group(proc, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        def _force():
+            time.sleep(2)
+            if proc.poll() is None:
+                try:
+                    _signal_group(proc, _SIGKILL)
+                except ProcessLookupError:
+                    pass
+        threading.Thread(target=_force, daemon=True).start()
+
+
+# ---------------------------------------------------------------- voice
+
+def _speech_text(text: str) -> str:
+    text = re.sub(r"```[\s\S]*?```", " (код в окне) ", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"[*_#>|]+", " ", text)
+    text = re.sub(r"https?://\S+", " ссылка ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:1500]
+
+
+_WIN_TTS = (
+    "Add-Type -AssemblyName System.Speech; "
+    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+    "$s.Rate = 2; "
+    "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq 'ru-RU' } | Select-Object -First 1; "
+    "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
+    "$t = [IO.File]::ReadAllText($env:CLAUDIA_TTS_FILE, [Text.Encoding]::UTF8); "
+    "Remove-Item -LiteralPath $env:CLAUDIA_TTS_FILE; "
+    "$s.Speak($t)"
+)
+
+
+def _start_speaker(spoken: str) -> subprocess.Popen:
+    if not IS_WINDOWS:
+        return subprocess.Popen(["/usr/bin/say", "-v", "Milena", "-r", "195", spoken],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    fd, path = tempfile.mkstemp(suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(spoken)
+    return subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", _WIN_TTS],
+                            env={**os.environ, "CLAUDIA_TTS_FILE": path},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+
+
+def speak(text: str) -> None:
+    global _speaker
+    stop_speaking()
+    spoken = _speech_text(text)
+    if not spoken:
+        return
+    try:
+        _speaker = _start_speaker(spoken)
+    except OSError as exc:
+        log(f"say failed: {exc}")
+
+
+def stop_speaking() -> None:
+    global _speaker
+    if _speaker and _speaker.poll() is None:
+        _speaker.terminate()
+    _speaker = None
+
+
+def transcribe(audio_b64: object, mime: object) -> None:
+    global _whisper
+    try:
+        audio = base64.b64decode(str(audio_b64), validate=True)
+    except ValueError:
+        emit("transcript", ok=False, message="Не удалось прочитать запись.")
+        return
+    if len(audio) < 800:
+        emit("transcript", ok=False, message="Запись слишком короткая.")
+        return
+    suffix = ".mp4" if "mp4" in str(mime) or "m4a" in str(mime) else ".webm" if "webm" in str(mime) else ".wav"
+    try:
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        from faster_whisper import WhisperModel
+        if _whisper is None:
+            _whisper = WhisperModel("base", device="cpu", compute_type="int8")
+        with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
+            tmp.write(audio)
+            tmp.flush()
+            segments, _info = _whisper.transcribe(tmp.name, language="ru", vad_filter=True)
+            text = " ".join(segment.text.strip() for segment in segments).strip()
+        emit("transcript", ok=bool(text), text=text, message="" if text else "Не расслышал речь.")
+    except Exception as exc:  # noqa: BLE001 - report any recognizer failure to the UI
+        log(f"transcribe failed: {exc!r}")
+        emit("transcript", ok=False, message=f"Распознавание речи недоступно: {exc}")
+
+
+# ---------------------------------------------------------------- main loop
+
+def handle(request: dict) -> None:
+    kind = request.get("type")
+    if kind == "status":
+        emit("status", **status_payload())
+    elif kind == "send":
+        if _proc is not None and _proc.poll() is None:
+            emit("error", message="Клаудия ещё отвечает. Дождитесь ответа или нажмите «Стоп».")
+            return
+        files = request.get("files") if isinstance(request.get("files"), list) else []
+        text = str(request.get("text", ""))
+        if not text.strip() and not files:
+            return
+        stop_speaking()
+        threading.Thread(target=run_claude, args=(text, files), daemon=True).start()
+    elif kind == "stop":
+        stop_claude()
+        stop_speaking()
+    elif kind == "new":
+        stop_claude()
+        reset_session()
+        STATE["history"] = []
+        save_state()
+        emit("status", **status_payload())
+    elif kind == "set":
+        cwd = request.get("cwd")
+        if isinstance(cwd, str) and Path(cwd).expanduser().is_dir():
+            new_cwd = str(Path(cwd).expanduser().resolve())
+            if new_cwd != STATE["cwd"]:
+                STATE["cwd"] = new_cwd
+                reset_session()  # sessions are tied to a folder
+                add_history("system", f"Рабочая папка: {new_cwd.replace(str(HOME), '~')} · новая сессия")
+        if request.get("mode") in MODES:
+            STATE["mode"] = request["mode"]
+        model = request.get("model")
+        if model is not None and model != STATE["model"]:
+            # The catalog downloads in the background; let a startup model pick wait for it
+            # instead of being rejected as unknown.
+            if model not in MODEL_IDS and not _CATALOG_READY.wait(timeout=25):
+                log("catalog still unavailable while checking model")
+            if is_known_model(model):
+                STATE["model"] = model
+                info = model_info(model)
+                warn = "" if info.get("tools", True) else " · ⚠ модель не поддерживает инструменты, Claude Code с ней работать не сможет"
+                add_history("system", f"Модель: {info.get('name', model)} · ${info.get('price', '?')} за 1 млн токенов{warn}")
+            else:
+                emit("error", message=f"Модель «{model}» не найдена в каталоге OpenRouter.")
+        hue = request.get("hue")
+        if isinstance(hue, (int, float)) and not isinstance(hue, bool):
+            STATE["hue"] = int(hue) % 360
+        if isinstance(request.get("voice"), bool):
+            STATE["voice"] = request["voice"]
+            if not STATE["voice"]:
+                stop_speaking()
+        save_state()
+        emit("status", **status_payload())
+    elif kind == "transcribe":
+        threading.Thread(target=transcribe, args=(request.get("audio"), request.get("mime")), daemon=True).start()
+    elif kind == "catalog":
+        if request.get("refresh"):
+            threading.Thread(target=load_catalog, kwargs={"force": True}, daemon=True).start()
+        else:
+            emit("catalog", models=catalog_snapshot(), updated_ago=None, error=None)
+    elif kind == "save_key":
+        save_key(request.get("key"))
+        emit("status", **status_payload())
+    elif kind == "speak":
+        speak(str(request.get("text", "")))
+    elif kind == "stop_speak":
+        stop_speaking()
+
+
+def _shutdown(_signum, _frame) -> None:
+    stop_claude()
+    stop_speaking()
+    os._exit(0)
+
+
+def main() -> None:
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    heal_state()
+    emit("ready")
+    threading.Thread(target=load_catalog, daemon=True).start()
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            if isinstance(request, dict):
+                handle(request)
+        except Exception as exc:  # noqa: BLE001 - keep the bridge alive
+            log(f"request failed: {exc!r}")
+            emit("error", message=f"Ошибка моста: {exc}")
+    stop_claude()
+
+
+if __name__ == "__main__":
+    main()
