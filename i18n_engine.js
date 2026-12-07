@@ -54,7 +54,7 @@ function translateDOM(root){
 let i18nQueued=false;
 function queueI18n(){if(i18nQueued)return;i18nQueued=true;requestAnimationFrame(()=>{i18nQueued=false;translateDOM(document.body)})}
 function setLang(lang){
-  if(!['ru','en','es'].includes(lang))lang='ru';
+  if(!['ru','en','es'].includes(lang))lang='en';
   CUR_LANG=lang;
   try{localStorage.setItem('claudia-lang',lang)}catch{}
   document.documentElement.lang=lang;

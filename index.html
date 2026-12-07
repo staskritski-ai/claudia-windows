@@ -310,7 +310,7 @@ function translateDOM(root){
 let i18nQueued=false;
 function queueI18n(){if(i18nQueued)return;i18nQueued=true;requestAnimationFrame(()=>{i18nQueued=false;translateDOM(document.body)})}
 function setLang(lang){
-  if(!['ru','en','es'].includes(lang))lang='ru';
+  if(!['ru','en','es'].includes(lang))lang='en';
   CUR_LANG=lang;
   try{localStorage.setItem('claudia-lang',lang)}catch{}
   document.documentElement.lang=lang;
@@ -481,7 +481,7 @@ $('skill').onclick=e=>{e.stopPropagation();$('model-menu').hidden=true;$('skill-
 document.addEventListener('click',e=>{if(!$('skill-menu').hidden&&!$('skill-menu').contains(e.target))$('skill-menu').hidden=true});
 $('lang-select').onchange=e=>setLang(e.target.value);
 document.querySelectorAll('#lang-switch button').forEach(b=>b.onclick=ev=>{ev.stopPropagation();setLang(b.dataset.lang)});
-let initialLang='ru';try{initialLang=localStorage.getItem('claudia-lang')||'ru'}catch{}
+let initialLang='en';try{initialLang=localStorage.getItem('claudia-lang')||'en'}catch{}
 setLang(initialLang);
 new MutationObserver(queueI18n).observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['title','placeholder','aria-label']});
 $('model').onclick=e=>{e.stopPropagation();$('model-menu').hidden=!$('model-menu').hidden};
