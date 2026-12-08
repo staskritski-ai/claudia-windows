@@ -94,7 +94,7 @@ def _start_folder() -> str:
 
 
 def _default_state() -> dict:
-    return {"skill": None, "cwd": _start_folder(), "mode": "auto", "voice": False, "hue": 18, "model": DEFAULT_MODEL, "session_id": None, "session_cost": 0.0, "cli_cost_total": 0.0, "session_requests": 0, "history": []}
+    return {"skill": None, "cwd": _start_folder(), "mode": "auto", "voice": False, "hue": 18, "model": DEFAULT_MODEL, "session_id": None, "session_cost": 0.0, "cli_cost_total": 0.0, "session_requests": 0, "history": [], "summary": ""}
 
 
 def load_state() -> dict:
@@ -629,6 +629,129 @@ def _result_text(content) -> str:
     return ""
 
 
+AUTO_COMPACT_AFTER = 15  # requests in one session before the next message compacts it first
+SUMMARY_DIR = STATE_DIR / "summaries"  # every summary is kept here; OpenJarvis archives them from this folder
+
+SUMMARY_PROMPT = ("Сделай краткую сводку этой беседы по-русски, не больше 120 слов, для продолжения в новой сессии. "
+                  "Только то, что нужно знать дальше: что просил пользователь, что сделано, какие файлы затронуты, "
+                  "решения, ошибки и открытые вопросы. Не пиши про режимы работы, системные инструкции, "
+                  "служебные файлы и навыки, которые не использовались. Без вступления.")
+
+
+def with_summary(prompt: str, summary: str) -> str:
+    """The first message of a new session carries the summary of the one it replaces."""
+    return ("Сводка предыдущей сессии, опирайся на неё при ответе:\n"
+            f"{summary.strip()}\n\nНовый запрос:\n{prompt}")
+
+
+def _claude_env(key: str) -> dict:
+    env = {**os.environ,
+           "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
+           "ANTHROPIC_AUTH_TOKEN": key,
+           "ANTHROPIC_API_KEY": ""}
+    if not IS_WINDOWS:  # Finder-launched apps get a minimal PATH
+        env["PATH"] = f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "/usr/bin:/bin")
+    return env
+
+
+def summarize_session(session_id: str, model: str, cwd: str, key: str) -> tuple[str, float | None]:
+    """One non-interactive call that resumes the session in plan mode (no tools) and asks for a summary."""
+    cli = _find_cli()
+    if not cli:
+        raise RuntimeError(CLI_HINT)
+    command = [cli, "-p", "--output-format", "json", "--permission-mode", "plan",
+               "--model", model, "--resume", session_id, "--", SUMMARY_PROMPT]
+    completed = subprocess.run(command, cwd=cwd, env=_claude_env(key), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=240)
+    try:
+        data = json.loads(completed.stdout or "{}")
+    except ValueError:
+        data = {}
+    if completed.returncode != 0 or not isinstance(data, dict) or data.get("is_error"):
+        detail = str(data.get("result") or completed.stderr or "").strip()[-300:]
+        raise RuntimeError(f"Claude Code не вернул сводку. {detail}".strip())
+    text = str(data.get("result") or "").strip()
+    if not text:
+        raise RuntimeError("сводка пустая")
+    cost = data.get("total_cost_usd")
+    return text, float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+
+
+def should_auto_compact(state: dict) -> bool:
+    return bool(state.get("session_id")) and int(state.get("session_requests") or 0) >= AUTO_COMPACT_AFTER
+
+
+def save_summary_file(text: str, cwd: str, model: str, requests: int) -> Path:
+    when = time.strftime("%Y-%m-%d-%H%M%S")
+    path = SUMMARY_DIR / f"{when}-{requests}req.md"
+    SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
+    folder = cwd.replace(str(HOME), "~")
+    path.write_text(f"---\ncreated: {time.strftime('%Y-%m-%dT%H:%M:%S')}\nfolder: {folder}\n"
+                    f"model: {model}\nrequests: {requests}\nkind: session-summary\n---\n\n{text.strip()}\n",
+                    encoding="utf-8")
+    return path
+
+
+def compact_session(auto: bool = False) -> bool:
+    """Replace the current session with a summary; the next message starts a fresh session with it.
+
+    auto=True is used before a message when the session is long: no 'done' event, the message follows.
+    Returns True when the session was compacted.
+    """
+    with _state_lock:
+        session_id = STATE.get("session_id")
+        cwd = STATE["cwd"]
+        model = STATE["model"]
+        requests = int(STATE.get("session_requests") or 0)
+    if _proc is not None and _proc.poll() is None:
+        emit("error", message="Стив-бридж ещё отвечает. Дождитесь ответа, потом сжимайте.")
+        return False
+    if not session_id:
+        emit("error", message="Сжимать пока нечего: диалог ещё не начат.")
+        return False
+    key = read_key()
+    if not key:
+        emit("error", message="Нет ключа OpenRouter. Откройте настройки (⚙) и вставьте ключ sk-or-…")
+        return False
+    emit("start", model=model)
+    try:
+        text, cost = summarize_session(session_id, model, cwd, key)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        emit("error", message=f"Не удалось сжать диалог: {exc}")
+        if not auto:
+            emit("done", ok=False, text="")
+        return False
+    try:
+        save_summary_file(text, cwd, model, requests)
+    except OSError as exc:
+        log(f"summary file not saved: {exc}")
+    with _state_lock:
+        STATE["summary"] = text
+        reset_session()
+    cost_note = f" · ${cost:.4f}" if cost is not None else ""
+    reason = "сессия длинная, сжата автоматически" if auto else "сжат вручную"
+    add_history("system", f"Диалог {reason}: сводка {len(text.split())} слов{cost_note}. Следующий запрос пойдёт в новой сессии.")
+    log(f"compacted session after {requests} requests, summary {len(text.split())} words")
+    emit("status", **status_payload())
+    if not auto:
+        emit("done", ok=True, text="")
+    return True
+
+
+_turn_lock = threading.Lock()  # one turn at a time: a message and a compaction never overlap
+
+
+def _in_turn(target, *args) -> None:
+    """Run a message or a compaction only after the previous one has finished and saved its state."""
+    with _turn_lock:
+        target(*args)
+
+
+def _auto_compact_then_send(text: str, files: list[str]) -> None:
+    compact_session(auto=True)  # if it fails, the message still goes out in the current session
+    run_claude(text, files)
+
+
 def run_claude(text: str, files: list[str]) -> None:
     global _proc
     cli = _find_cli()
@@ -647,10 +770,13 @@ def run_claude(text: str, files: list[str]) -> None:
         model = STATE["model"]
         session_id = STATE.get("session_id")
         voice = bool(STATE["voice"])
+        summary = str(STATE.get("summary") or "")
     prompt = text.strip()
     skill = STATE.get("skill")
     if skill:
         prompt = f"Используй навык «{skill}» для этой задачи.\n\n" + (prompt or "Выполни задачу с помощью этого навыка.")
+    if summary and not session_id:
+        prompt = with_summary(prompt or "Продолжим.", summary)
     add_dirs: list[str] = []
     clean_files = []
     for raw in files or []:
@@ -672,12 +798,7 @@ def run_claude(text: str, files: list[str]) -> None:
         command += ["--add-dir", directory]
     command += ["--", prompt]
 
-    env = {**os.environ,
-           "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
-           "ANTHROPIC_AUTH_TOKEN": key,
-           "ANTHROPIC_API_KEY": ""}
-    if not IS_WINDOWS:  # Finder-launched apps get a minimal PATH
-        env["PATH"] = f"{HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", "/usr/bin:/bin")
+    env = _claude_env(key)
     log(f"run claude in {cwd} mode={mode} model={model} resume={bool(session_id)}")
     emit("start", model=model)
     reply_parts: list[str] = []
@@ -940,20 +1061,32 @@ def handle(request: dict) -> None:
         emit("status", **status_payload())
     elif kind == "send":
         if _proc is not None and _proc.poll() is None:
-            emit("error", message="Клаудия ещё отвечает. Дождитесь ответа или нажмите «Стоп».")
+            emit("error", message="Стив-бридж ещё отвечает. Дождитесь ответа или нажмите «Стоп».")
             return
         files = request.get("files") if isinstance(request.get("files"), list) else []
         text = str(request.get("text", ""))
         if not text.strip() and not files:
             return
         stop_speaking()
-        threading.Thread(target=run_claude, args=(text, files), daemon=True).start()
+        if text.strip() == "/сжать" and not files:
+            threading.Thread(target=_in_turn, args=(compact_session,), daemon=True).start()
+            return
+        with _state_lock:
+            long_session = should_auto_compact(STATE)
+        target = _auto_compact_then_send if long_session else run_claude
+        threading.Thread(target=_in_turn, args=(target, text, files), daemon=True).start()
     elif kind == "stop":
         stop_claude()
         stop_speaking()
+    elif kind == "compact":
+        if _proc is not None and _proc.poll() is None:
+            emit("error", message="Стив-бридж ещё отвечает. Дождитесь ответа, потом сжимайте.")
+            return
+        threading.Thread(target=_in_turn, args=(compact_session,), daemon=True).start()
     elif kind == "new":
         stop_claude()
         reset_session()
+        STATE["summary"] = ""
         STATE["history"] = []
         save_state()
         emit("status", **status_payload())
@@ -964,6 +1097,7 @@ def handle(request: dict) -> None:
             if new_cwd != STATE["cwd"]:
                 STATE["cwd"] = new_cwd
                 reset_session()  # sessions are tied to a folder
+                STATE["summary"] = ""
                 add_history("system", f"Рабочая папка: {new_cwd.replace(str(HOME), '~')} · новая сессия")
         if "skill" in request:
             wanted = request.get("skill")

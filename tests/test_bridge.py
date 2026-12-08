@@ -167,3 +167,109 @@ class BridgeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionSummaryTests(unittest.TestCase):
+    def test_summary_is_put_before_the_new_request(self):
+        text = cb.with_summary("Поправь смету", "Сделали отмостку 75 пм.")
+        self.assertTrue(text.startswith("Сводка предыдущей сессии"))
+        self.assertIn("Сделали отмостку 75 пм.", text)
+        self.assertTrue(text.endswith("Новый запрос:\nПоправь смету"))
+
+    def test_summary_is_read_from_claude_json_result(self):
+        import subprocess
+        from unittest import mock
+        fake = subprocess.CompletedProcess(
+            args=[], returncode=0, stderr="",
+            stdout=json.dumps({"result": "Сводка: отмостка.", "is_error": False, "total_cost_usd": 0.0123}))
+        with mock.patch.object(cb, "_find_cli", return_value="/bin/echo"), \
+             mock.patch.object(cb.subprocess, "run", return_value=fake) as run:
+            text, cost = cb.summarize_session("sid-1", "anthropic/claude-haiku-5.5", "/tmp", "sk-or-test")
+        self.assertEqual(text, "Сводка: отмостка.")
+        self.assertAlmostEqual(cost, 0.0123)
+        command = run.call_args.args[0]
+        self.assertIn("plan", command)          # no tools while summarising
+        self.assertIn("sid-1", command)         # resumes the session being compacted
+
+    def test_empty_or_failed_summary_is_an_error(self):
+        import subprocess
+        from unittest import mock
+        empty = subprocess.CompletedProcess(args=[], returncode=0, stderr="",
+                                            stdout=json.dumps({"result": "  ", "is_error": False}))
+        with mock.patch.object(cb, "_find_cli", return_value="/bin/echo"), \
+             mock.patch.object(cb.subprocess, "run", return_value=empty):
+            with self.assertRaises(RuntimeError):
+                cb.summarize_session("sid-1", "m", "/tmp", "sk-or-test")
+
+    def test_compact_without_a_session_says_so(self):
+        events = []
+        original_emit = cb.emit
+        cb.emit = lambda event, **data: events.append((event, data))
+        try:
+            with cb._state_lock:
+                cb.STATE["session_id"] = None
+            cb.compact_session()
+        finally:
+            cb.emit = original_emit
+        self.assertEqual(events[0][0], "error")
+        self.assertIn("нечего", events[0][1]["message"])
+
+
+class AutoCompactTests(unittest.TestCase):
+    def test_threshold_is_fifteen_requests_in_a_session(self):
+        self.assertFalse(cb.should_auto_compact({"session_id": "s", "session_requests": 14}))
+        self.assertTrue(cb.should_auto_compact({"session_id": "s", "session_requests": 15}))
+        self.assertFalse(cb.should_auto_compact({"session_id": None, "session_requests": 41}))
+
+    def test_summary_file_is_written_with_front_matter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = cb.SUMMARY_DIR
+            cb.SUMMARY_DIR = pathlib.Path(tmp) / "summaries"
+            try:
+                path = cb.save_summary_file("Сделали отмостку.", "/tmp/work", "anthropic/claude-haiku-5.5", 15)
+                body = path.read_text(encoding="utf-8")
+            finally:
+                cb.SUMMARY_DIR = original
+        self.assertTrue(path.name.endswith("-15req.md"))
+        self.assertIn("kind: session-summary", body)
+        self.assertIn("requests: 15", body)
+        self.assertTrue(body.rstrip().endswith("Сделали отмостку."))
+
+    def test_auto_compaction_is_quiet_and_keeps_the_summary(self):
+        from unittest import mock
+        events = []
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(cb, "SUMMARY_DIR", pathlib.Path(tmp) / "summaries"), \
+             mock.patch.object(cb, "summarize_session", return_value=("Сводка 15 запросов.", None)), \
+             mock.patch.object(cb, "read_key", return_value="sk-or-test"), \
+             mock.patch.object(cb, "emit", side_effect=lambda event, **data: events.append(event)):
+            with cb._state_lock:
+                cb.STATE.update({"session_id": "s-1", "session_requests": 15, "summary": ""})
+            ok = cb.compact_session(auto=True)
+            with cb._state_lock:
+                summary, session = cb.STATE["summary"], cb.STATE["session_id"]
+        self.assertTrue(ok)
+        self.assertEqual(summary, "Сводка 15 запросов.")
+        self.assertIsNone(session)
+        self.assertNotIn("done", events)  # the message that follows reports its own 'done'
+
+
+class TurnOrderTests(unittest.TestCase):
+    def test_turns_do_not_overlap(self):
+        import threading
+        import time
+        order = []
+
+        def slow(name):
+            order.append(f"{name}-start")
+            time.sleep(0.05)
+            order.append(f"{name}-end")
+
+        threads = [threading.Thread(target=cb._in_turn, args=(slow, name)) for name in ("compact", "message")]
+        for thread in threads:
+            thread.start()
+            time.sleep(0.01)
+        for thread in threads:
+            thread.join()
+        self.assertEqual(order[0].split("-")[0], order[1].split("-")[0])  # the first one finishes first
+        self.assertEqual(order[1], order[0].replace("start", "end"))

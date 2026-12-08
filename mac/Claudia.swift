@@ -5,6 +5,20 @@ import Foundation
 
 // Стив-бридж — native window around the Claude Code bridge, in the OpenJarvis Voice style.
 
+/// Keeps bridge.log small: when it grows past 1 MB, only its last 200 KB (whole lines) are kept.
+/// Runs before the log is opened for writing, so the bridge never appends after a gap.
+func trimBridgeLog(_ url: URL, maxBytes: Int = 1_000_000, keepBytes: Int = 200_000) {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+          let size = attrs[.size] as? Int, size > maxBytes,
+          let data = try? Data(contentsOf: url) else { return }
+    let tail = Data(data.suffix(keepBytes))
+    var body = tail
+    if let newline = tail.firstIndex(of: 0x0A) {
+        body = Data(tail[(newline + 1)...])
+    }
+    try? body.write(to: url, options: .atomic)
+}
+
 final class JarvisWindow: NSWindow {
     override var canBecomeKey: Bool { true }
 }
@@ -58,6 +72,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
     private var resources: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Resources") }
 
+    /// Where the page and the bridge script come from. Development: when ~/.local/share/claudia/dev-source
+    /// names a folder with the working sources, the app runs them directly, so an edit plus ⌘R is enough.
+    /// Without that file the app uses its own bundle, as in a release.
+    private var sourceDir: URL {
+        let marker = home.appendingPathComponent(".local/share/claudia/dev-source")
+        if let raw = try? String(contentsOf: marker, encoding: .utf8) {
+            let dir = URL(fileURLWithPath: raw.trimmingCharacters(in: .whitespacesAndNewlines), isDirectory: true)
+            if FileManager.default.fileExists(atPath: dir.appendingPathComponent("claudia_bridge.py").path) {
+                return dir
+            }
+        }
+        return resources
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         installMenu()
@@ -89,8 +117,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         win.setFrameAutosaveName("ClaudiaMainWindow")
         window = win
 
-        let page = resources.appendingPathComponent("index.html")
-        view.loadFileURL(page, allowingReadAccessTo: resources)
+        let page = sourceDir.appendingPathComponent("index.html")
+        view.loadFileURL(page, allowingReadAccessTo: sourceDir)
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         beginBridgeAfterRuntimeCheck()
@@ -211,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func startBridge() {
         guard bridge?.isRunning != true else { return }
-        let script = resources.appendingPathComponent("claude_bridge.py")
+        let script = sourceDir.appendingPathComponent("claudia_bridge.py")
         // The bundled runtime, unpacked on first launch. Falls back to the system Python only when it is missing.
         let voicePython = runtimeDir.appendingPathComponent("bin/python3")
         let python: URL = FileManager.default.isExecutableFile(atPath: voicePython.path)
@@ -239,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             if !FileManager.default.fileExists(atPath: log.path) {
                 FileManager.default.createFile(atPath: log.path, contents: nil)
             }
+            trimBridgeLog(log)
             let logHandle = try FileHandle(forWritingTo: log)
             try logHandle.seekToEnd()
             process.standardError = logHandle
@@ -295,6 +324,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         DispatchQueue.main.async { [weak self] in self?.webView?.evaluateJavaScript(script) }
     }
 
+    /// ⌘R: restart the bridge and reload the page, so edits to the sources show up at once.
+    @objc private func reloadApp() {
+        stopBridge()
+        pageLoaded = false
+        pendingEvents.removeAll()
+        let page = sourceDir.appendingPathComponent("index.html")
+        webView?.loadFileURL(page, allowingReadAccessTo: sourceDir)
+        beginBridgeAfterRuntimeCheck()
+    }
+
     private func stopBridge() {
         bridgeInput?.closeFile()
         bridgeInput = nil
@@ -311,6 +350,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Скрыть Стив-бридж", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let reloadItem = NSMenuItem(title: "Перезагрузить", action: #selector(reloadApp), keyEquivalent: "r")
+        reloadItem.target = self
+        appMenu.addItem(reloadItem)
         let unpackItem = NSMenuItem(title: "Распаковать голосовой модуль", action: #selector(unpackVoiceRuntime), keyEquivalent: "")
         unpackItem.target = self
         appMenu.addItem(unpackItem)
