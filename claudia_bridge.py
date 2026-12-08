@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""JSON-lines bridge between the Клаудия window and the Claude Code CLI.
+"""JSON-lines bridge between the Стив-бридж window and the Claude Code CLI.
 
 Requests (one JSON object per line on stdin):
   {"type": "status"}
@@ -16,8 +16,13 @@ Events go to stdout as JSON lines with an "event" field.
 from __future__ import annotations
 
 import base64
+import functools
+import hashlib
+import ssl
+import urllib.request
 import json
 import os
+import pathlib
 import re
 import shutil
 import signal
@@ -36,7 +41,6 @@ _NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0
 EVENT_SINK = None  # set by the window host; when None, events go to stdout
 
 HOME = Path.home()
-CLAUDE = Path(shutil.which("claude") or shutil.which("claude.exe") or HOME / ".local" / "bin" / ("claude.exe" if IS_WINDOWS else "claude"))
 STATE_DIR = HOME / ".local" / "share" / "claudia"
 STATE_FILE = STATE_DIR / "state.json"
 KEYCHAIN_SERVICE = "Claude Code OpenRouter"
@@ -83,8 +87,14 @@ def log(message: str) -> None:
 
 # ---------------------------------------------------------------- state
 
+def _start_folder() -> str:
+    # The user's own Desktop when it exists (macOS and Windows), else the home folder.
+    desktop = HOME / "Desktop"
+    return str(desktop if desktop.is_dir() else HOME)
+
+
 def _default_state() -> dict:
-    return {"cwd": str(HOME / "Desktop"), "mode": "auto", "voice": False, "hue": 18, "model": DEFAULT_MODEL, "session_id": None, "session_cost": 0.0, "session_requests": 0, "history": []}
+    return {"skill": None, "cwd": _start_folder(), "mode": "auto", "voice": False, "hue": 18, "model": DEFAULT_MODEL, "session_id": None, "session_cost": 0.0, "cli_cost_total": 0.0, "session_requests": 0, "history": []}
 
 
 def load_state() -> dict:
@@ -96,7 +106,7 @@ def load_state() -> dict:
     except (OSError, ValueError):
         pass
     if not Path(str(state["cwd"])).is_dir():
-        state["cwd"] = str(HOME / "Desktop")
+        state["cwd"] = _start_folder()
     if state["mode"] not in MODES:
         state["mode"] = "auto"
     if not isinstance(state["model"], str) or not MODEL_ID_RE.match(state["model"]):
@@ -128,7 +138,23 @@ def save_state() -> None:
 def reset_session() -> None:
     STATE["session_id"] = None
     STATE["session_cost"] = 0.0
+    STATE["cli_cost_total"] = 0.0
     STATE["session_requests"] = 0
+
+
+def apply_cli_cost(total: object) -> float | None:
+    """Claude Code reports cost as a running total for its session. Add only this turn's part to the session sum.
+
+    Returns this turn's cost, or None when the CLI reported nothing usable. Call under _state_lock.
+    """
+    if not isinstance(total, (int, float)) or total < 0:
+        return None
+    total = float(total)
+    base = float(STATE.get("cli_cost_total") or 0.0)
+    turn = total - base if total >= base else total  # the CLI counter restarted: the whole value is new
+    STATE["cli_cost_total"] = total
+    STATE["session_cost"] = float(STATE["session_cost"]) + turn
+    return turn
 
 
 def add_history(role: str, text: str, **extra) -> None:
@@ -157,6 +183,175 @@ def heal_state() -> None:
         log(f"state heal skipped: {exc}")
 
 
+def _skill_meta(path: Path) -> tuple[str, str]:
+    """Read name/description from the YAML frontmatter of a SKILL.md file."""
+    name, description = path.parent.name, ""
+    try:
+        head = path.read_text(encoding="utf-8", errors="replace")[:4000]
+    except OSError:
+        return name, description
+    match = re.match(r"^---\s*\n(.*?)\n---", head, re.S)
+    if match:
+        for line in match.group(1).splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() == "name" and value.strip():
+                name = value.strip().strip("\"'")
+            elif key.strip() == "description" and value.strip():
+                description = value.strip().strip("\"'")[:200]
+    return name, description
+
+
+def list_skills() -> list[dict]:
+    """Claude Code skills from the user folder and the working folder."""
+    roots = [HOME / ".claude" / "skills", Path(str(STATE["cwd"])) / ".claude" / "skills"]
+    found: dict[str, str] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for skill_md in sorted(root.glob("*/SKILL.md")):
+            name, description = _skill_meta(skill_md)
+            found.setdefault(name, description)
+    return [{"name": name, "description": description} for name, description in found.items()]
+
+
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+SKILLS_CATALOG_FILE = BUNDLE_DIR / "skills_catalog.json"
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_catalog_cache: dict | None = None
+
+
+def skill_catalog() -> dict:
+    global _catalog_cache
+    if _catalog_cache is None:
+        try:
+            _catalog_cache = json.loads(SKILLS_CATALOG_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _catalog_cache = {"repo": "", "commit": "", "skills": []}
+    return _catalog_cache
+
+
+def _catalog_entry(name: str) -> dict | None:
+    if not SKILL_NAME_RE.match(name or ""):
+        return None
+    return next((e for e in skill_catalog().get("skills", []) if e.get("name") == name), None)
+
+
+def _user_skills_root() -> Path:
+    return HOME / ".claude" / "skills"
+
+
+def _is_installed(name: str) -> bool:
+    return (_user_skills_root() / name / "SKILL.md").is_file()
+
+
+def skill_catalog_status() -> list[dict]:
+    return [{"name": e["name"], "description": e.get("description", ""),
+             "installed": _is_installed(e["name"]), "files": len(e.get("files", []))}
+            for e in skill_catalog().get("skills", []) if _catalog_entry(e.get("name"))]
+
+
+def _git_blob_sha(data: bytes) -> str:
+    """Same hash git uses for a file, so every downloaded file can be checked against the catalog."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _download(repo_path: str) -> bytes:
+    cat = skill_catalog()
+    url = f"https://raw.githubusercontent.com/{cat['repo']}/{cat['commit']}/{repo_path}"
+    with urllib.request.urlopen(url, timeout=30, context=_ssl_context()) as response:
+        return response.read(5_000_000)
+
+
+def _download_verified(name: str, rel: str, expected_sha: str) -> bytes:
+    data = _download(f"skills/{name}/{rel}")
+    if _git_blob_sha(data) != expected_sha:
+        raise ValueError(f"контрольная сумма файла {rel} не совпала")
+    return data
+
+
+def skill_preview(name: str) -> None:
+    entry = _catalog_entry(name)
+    if not entry:
+        emit("skill_preview", name=name, error="Такого навыка нет в каталоге.")
+        return
+    files = entry.get("files", [])
+    skill_md = next((f for f in files if f["path"] == "SKILL.md"), None)
+    try:
+        if not skill_md:
+            raise ValueError("в навыке нет SKILL.md")
+        text = _download_verified(name, "SKILL.md", skill_md["sha"]).decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001 - show the reason in the menu
+        log(f"skill_preview failed: {exc!r}")
+        emit("skill_preview", name=name, error=f"Не удалось загрузить навык: {exc}")
+        return
+    emit("skill_preview", name=name, description=entry.get("description", ""), files=len(files),
+         text=text[:2500], error="")
+
+
+def _one_at_a_time(fn):
+    """Run skill installs and removals one after another, so a double click cannot race on the same folder."""
+    lock = threading.Lock()
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with lock:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+@_one_at_a_time
+def install_skill(name: str) -> None:
+    entry = _catalog_entry(name)
+    if not entry:
+        emit("skill_result", name=name, ok=False, message="Навык не найден в каталоге.")
+        return
+    root = _user_skills_root()
+    staging = None
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".install-{name}-", dir=root))
+        for item in entry.get("files", []):
+            rel = item["path"]
+            if rel.startswith("/") or ".." in Path(rel).parts:
+                raise ValueError(f"небезопасный путь {rel}")
+            data = _download_verified(name, rel, item["sha"])
+            target = staging / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        dest = root / name
+        if dest.exists():
+            shutil.rmtree(dest)
+        staging.rename(dest)
+        staging = None
+    except Exception as exc:  # noqa: BLE001
+        log(f"install_skill failed: {exc!r}")
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        emit("skill_result", name=name, ok=False, message=f"Не удалось установить «{name}»: {exc}")
+        emit("status", **status_payload())
+        return
+    emit("skill_result", name=name, ok=True, message=f"Навык «{name}» установлен.")
+    emit("status", **status_payload())
+
+
+@_one_at_a_time
+def remove_skill(name: str) -> None:
+    if not SKILL_NAME_RE.match(name or ""):
+        emit("skill_result", name=name, ok=False, message="Некорректное имя навыка.")
+        return
+    root = _user_skills_root().resolve()
+    target = (root / name).resolve()
+    if target.parent != root or not target.is_dir():
+        emit("skill_result", name=name, ok=False, message="Навык не найден.")
+        return
+    shutil.rmtree(target)
+    with _state_lock:
+        if STATE.get("skill") == name:
+            STATE["skill"] = None
+            save_state()
+    emit("skill_result", name=name, ok=True, message=f"Навык «{name}» удалён.")
+    emit("status", **status_payload())
+
+
 def _status_payload_base() -> dict:
     with _state_lock:
         return {
@@ -182,7 +377,11 @@ def _status_payload_base() -> dict:
 def status_payload() -> dict:
     payload = _status_payload_base()
     payload["version"] = APP_VERSION
+    payload["windows"] = IS_WINDOWS
     payload["cli_found"] = _find_cli() is not None
+    payload["skills"] = list_skills()
+    payload["skill"] = STATE.get("skill")
+    payload["skill_catalog"] = skill_catalog_status()
     return payload
 
 
@@ -232,12 +431,8 @@ def _normalize_catalog(raw: list) -> list[dict]:
 def _download_catalog() -> list:
     from urllib.request import Request, urlopen
     import ssl
-    try:
-        import certifi
-        context = ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
-        context = ssl.create_default_context()
-    request = Request(CATALOG_URL, headers={"User-Agent": "Claudia/1.0", "Accept": "application/json"})
+    context = _ssl_context()
+    request = Request(CATALOG_URL, headers={"User-Agent": "StiwBridge/2.1.1", "Accept": "application/json"})
     with urlopen(request, timeout=25, context=context) as response:
         data = json.loads(response.read(20_000_000).decode("utf-8"))
     raw = data.get("data") if isinstance(data, dict) else None
@@ -331,6 +526,45 @@ def _native_write(key: str) -> None:
     subprocess.run(["/usr/bin/security", "-i"], input=command, capture_output=True, text=True, timeout=15, check=True)
 
 
+BALANCE_URL = "https://openrouter.ai/api/v1/auth/key"
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """HTTPS context with a CA bundle. The bundled Python and some Macs have no system certificates,
+    so use certifi, or the copy that pip vendors, before falling back to the system defaults."""
+    import importlib
+    for module_name in ("certifi", "pip._vendor.certifi"):
+        try:
+            return ssl.create_default_context(cafile=importlib.import_module(module_name).where())
+        except Exception:  # noqa: BLE001 - try the next bundle
+            continue
+    return ssl.create_default_context()
+
+
+def balance_from_payload(data: object) -> dict:
+    """Turn the OpenRouter /auth/key answer into what the UI shows: money left, or money spent when there is no limit."""
+    info = data.get("data", data) if isinstance(data, dict) else {}
+    def money_or_none(value: object) -> float | None:
+        return float(value) if isinstance(value, (int, float)) else None
+    return {"usage": money_or_none(info.get("usage")) or 0.0,
+            "limit_remaining": money_or_none(info.get("limit_remaining")),
+            "limit": money_or_none(info.get("limit"))}
+
+
+def fetch_balance() -> None:
+    key = read_key()
+    if not key:
+        emit("balance", ok=False, message="Нет ключа OpenRouter")
+        return
+    try:
+        request = urllib.request.Request(BALANCE_URL, headers={"Authorization": f"Bearer {key}", "User-Agent": "StiwBridge/2.1.1"})
+        with urllib.request.urlopen(request, timeout=20, context=_ssl_context()) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        emit("balance", ok=True, **balance_from_payload(payload))
+    except Exception as exc:  # noqa: BLE001 - the balance is optional, never break the chat
+        emit("balance", ok=False, message=f"Баланс недоступен: {exc}")
+
+
 def read_key() -> str:
     try:
         key = _native_read()
@@ -353,7 +587,7 @@ def save_key(key: object) -> None:
 
 
 # CLI lookup at call time: the app may start before Claude Code is installed.
-APP_VERSION = "2.0"
+APP_VERSION = "2.1.1"
 CLI_HINT = ("Не найден Claude Code CLI. Установите его по инструкции Anthropic для вашей системы "
             "и перезапустите приложение.")
 
@@ -414,6 +648,9 @@ def run_claude(text: str, files: list[str]) -> None:
         session_id = STATE.get("session_id")
         voice = bool(STATE["voice"])
     prompt = text.strip()
+    skill = STATE.get("skill")
+    if skill:
+        prompt = f"Используй навык «{skill}» для этой задачи.\n\n" + (prompt or "Выполни задачу с помощью этого навыка.")
     add_dirs: list[str] = []
     clean_files = []
     for raw in files or []:
@@ -501,9 +738,7 @@ def run_claude(text: str, files: list[str]) -> None:
         if final is not None:
             with _state_lock:
                 STATE["session_id"] = final.get("session_id") or STATE.get("session_id")
-                cost = final.get("total_cost_usd")
-                if isinstance(cost, (int, float)) and cost >= 0:
-                    STATE["session_cost"] = float(STATE["session_cost"]) + float(cost)
+                cost = apply_cli_cost(final.get("total_cost_usd"))
                 STATE["session_requests"] += 1
                 session_cost = STATE["session_cost"]
                 session_requests = STATE["session_requests"]
@@ -533,7 +768,7 @@ def run_claude(text: str, files: list[str]) -> None:
                 session_id = STATE.get("session_id")
             emit("done", ok=False, text=reply, session_id=session_id)
     except OSError as exc:
-        emit("error", message=f"Не удалось запустить Claude Code ({CLAUDE}): {exc}")
+        emit("error", message=f"Не удалось запустить Claude Code ({cli}): {exc}")
         emit("done", ok=False)
     finally:
         with _proc_lock:
@@ -568,11 +803,55 @@ def stop_claude() -> None:
 
 # ---------------------------------------------------------------- voice
 
-def _speech_text(text: str) -> str:
-    text = re.sub(r"```[\s\S]*?```", " (код в окне) ", text)
+_SPOKEN = {"ru": ("(код в окне)", "ссылка"), "en": ("(code in the window)", "link"), "es": ("(código en la ventana)", "enlace")}
+_MAC_LOCALE = {"ru": ("ru_",), "en": ("en_US", "en_GB"), "es": ("es_ES", "es_MX", "es_")}
+_mac_voices: list[tuple[str, str]] | None = None
+_MAC_PREFERRED = ("Samantha", "Alex", "Milena", "Monica", "Paulina", "Jorge", "Daniel", "Karen", "Yuri", "Juan", "Diego", "Eddy")
+
+
+def _mac_voice(lang: str) -> list[str]:
+    """`-v NAME` args for an installed macOS voice of this language; empty list means system default."""
+    global _mac_voices
+    if _mac_voices is None:
+        _mac_voices = []
+        try:
+            out = subprocess.run(["/usr/bin/say", "-v", "?"], capture_output=True, text=True, timeout=10).stdout
+            for line in out.splitlines():
+                head = line.split("#")[0].split()
+                if len(head) >= 2:
+                    _mac_voices.append((" ".join(head[:-1]), head[-1]))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    matches = [name for prefix in _MAC_LOCALE.get(lang, ()) for name, locale in _mac_voices if locale.startswith(prefix)]
+    if not matches:
+        return []
+    # Several novelty voices share en_US, so prefer the ordinary speaking ones.
+    for preferred in _MAC_PREFERRED:
+        for name in matches:
+            if name.split(" (")[0] == preferred:
+                return ["-v", name]
+    return ["-v", matches[0]]
+_WIN_CULTURE = {"ru": "ru-RU", "en": "en-US", "es": "es-ES"}
+
+
+def _detect_lang(text: str) -> str:
+    """Pick a voice by the language of the text itself (the reply language, not the UI language)."""
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return "en"
+    if sum("\u0400" <= c <= "\u04ff" for c in letters) / len(letters) > 0.3:
+        return "ru"
+    if re.search(r"[¿¡ñáéíóú]", text, re.I) and re.search(r"\b(el|la|los|las|de|que|y|en|un|una|es|para|con)\b", text, re.I):
+        return "es"
+    return "en"
+
+
+def _speech_text(text: str, lang: str = "ru") -> str:
+    code_word, link_word = _SPOKEN.get(lang, _SPOKEN["en"])
+    text = re.sub(r"```[\s\S]*?```", f" {code_word} ", text)
     text = re.sub(r"`([^`]+)`", r"\1", text)
     text = re.sub(r"[*_#>|]+", " ", text)
-    text = re.sub(r"https?://\S+", " ссылка ", text)
+    text = re.sub(r"https?://\S+", f" {link_word} ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:1500]
 
@@ -581,7 +860,7 @@ _WIN_TTS = (
     "Add-Type -AssemblyName System.Speech; "
     "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
     "$s.Rate = 2; "
-    "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq 'ru-RU' } | Select-Object -First 1; "
+    "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq $env:CLAUDIA_TTS_CULTURE } | Select-Object -First 1; "
     "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
     "$t = [IO.File]::ReadAllText($env:CLAUDIA_TTS_FILE, [Text.Encoding]::UTF8); "
     "Remove-Item -LiteralPath $env:CLAUDIA_TTS_FILE; "
@@ -589,26 +868,27 @@ _WIN_TTS = (
 )
 
 
-def _start_speaker(spoken: str) -> subprocess.Popen:
+def _start_speaker(spoken: str, lang: str = "ru") -> subprocess.Popen:
     if not IS_WINDOWS:
-        return subprocess.Popen(["/usr/bin/say", "-v", "Milena", "-r", "195", spoken],
+        return subprocess.Popen(["/usr/bin/say", *_mac_voice(lang), "-r", "195", spoken],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     fd, path = tempfile.mkstemp(suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(spoken)
     return subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", _WIN_TTS],
-                            env={**os.environ, "CLAUDIA_TTS_FILE": path},
+                            env={**os.environ, "CLAUDIA_TTS_FILE": path, "CLAUDIA_TTS_CULTURE": _WIN_CULTURE.get(lang, "en-US")},
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
 
 
 def speak(text: str) -> None:
     global _speaker
     stop_speaking()
-    spoken = _speech_text(text)
+    lang = _detect_lang(text)
+    spoken = _speech_text(text, lang)
     if not spoken:
         return
     try:
-        _speaker = _start_speaker(spoken)
+        _speaker = _start_speaker(spoken, lang)
     except OSError as exc:
         log(f"say failed: {exc}")
 
@@ -618,6 +898,12 @@ def stop_speaking() -> None:
     if _speaker and _speaker.poll() is None:
         _speaker.terminate()
     _speaker = None
+
+
+def _whisper_source() -> str:
+    """Model folder shipped with the app if present (works offline), otherwise the 'base' name, downloaded on first use."""
+    bundled = os.environ.get("CLAUDIA_WHISPER_MODEL") or str(pathlib.Path(__file__).resolve().with_name("whisper-base"))
+    return bundled if os.path.isfile(os.path.join(bundled, "model.bin")) else "base"
 
 
 def transcribe(audio_b64: object, mime: object) -> None:
@@ -632,10 +918,9 @@ def transcribe(audio_b64: object, mime: object) -> None:
         return
     suffix = ".mp4" if "mp4" in str(mime) or "m4a" in str(mime) else ".webm" if "webm" in str(mime) else ".wav"
     try:
-        os.environ.setdefault("HF_HUB_OFFLINE", "1")
         from faster_whisper import WhisperModel
         if _whisper is None:
-            _whisper = WhisperModel("base", device="cpu", compute_type="int8")
+            _whisper = WhisperModel(_whisper_source(), device="cpu", compute_type="int8")
         with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
             tmp.write(audio)
             tmp.flush()
@@ -680,6 +965,14 @@ def handle(request: dict) -> None:
                 STATE["cwd"] = new_cwd
                 reset_session()  # sessions are tied to a folder
                 add_history("system", f"Рабочая папка: {new_cwd.replace(str(HOME), '~')} · новая сессия")
+        if "skill" in request:
+            wanted = request.get("skill")
+            if wanted in (None, ""):
+                STATE["skill"] = None
+            elif wanted in {skill["name"] for skill in list_skills()}:
+                STATE["skill"] = wanted
+            else:
+                emit("error", message=f"Навык «{wanted}» не найден в ~/.claude/skills.")
         if request.get("mode") in MODES:
             STATE["mode"] = request["mode"]
         model = request.get("model")
@@ -706,6 +999,8 @@ def handle(request: dict) -> None:
         emit("status", **status_payload())
     elif kind == "transcribe":
         threading.Thread(target=transcribe, args=(request.get("audio"), request.get("mime")), daemon=True).start()
+    elif kind == "balance":
+        threading.Thread(target=fetch_balance, daemon=True).start()
     elif kind == "catalog":
         if request.get("refresh"):
             threading.Thread(target=load_catalog, kwargs={"force": True}, daemon=True).start()
@@ -716,6 +1011,12 @@ def handle(request: dict) -> None:
         emit("status", **status_payload())
     elif kind == "speak":
         speak(str(request.get("text", "")))
+    elif kind == "skill_preview":
+        threading.Thread(target=skill_preview, args=(str(request.get("name", "")),), daemon=True).start()
+    elif kind == "skill_install":
+        threading.Thread(target=install_skill, args=(str(request.get("name", "")),), daemon=True).start()
+    elif kind == "skill_remove":
+        remove_skill(str(request.get("name", "")))
     elif kind == "stop_speak":
         stop_speaking()
 

@@ -1,4 +1,4 @@
 pywebview>=5.0
 keyring>=25.0
-# Optional, for voice input (first run downloads the Whisper model):
-# faster-whisper
+# Voice input: the Whisper model is bundled with the app, or downloaded on first use.
+faster-whisper
