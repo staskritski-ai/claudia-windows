@@ -34,7 +34,7 @@ class BridgeTests(unittest.TestCase):
     def test_status_reports_version_and_cli(self):
         cb.handle({"type": "status"})
         status = [e for e in self.events if e["event"] == "status"][-1]
-        self.assertEqual(status["version"], "2.1.1")
+        self.assertEqual(status["version"], "2.1.2")
         self.assertIn("windows", status)
         self.assertIn("cli_found", status)
         self.assertIn("key_configured", status)

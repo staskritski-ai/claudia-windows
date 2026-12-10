@@ -20,6 +20,8 @@ import functools
 import hashlib
 import ssl
 import urllib.request
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
 import json
 import os
 import pathlib
@@ -94,7 +96,7 @@ def _start_folder() -> str:
 
 
 def _default_state() -> dict:
-    return {"skill": None, "cwd": _start_folder(), "mode": "auto", "voice": False, "hue": 18, "model": DEFAULT_MODEL, "session_id": None, "session_cost": 0.0, "cli_cost_total": 0.0, "session_requests": 0, "history": [], "summary": ""}
+    return {"skill": None, "cwd": _start_folder(), "mode": "auto", "voice": False, "hue": 18, "model": DEFAULT_MODEL, "session_id": None, "session_cost": 0.0, "cli_cost_total": 0.0, "session_requests": 0, "history": [], "summary": "", "quick_model": "auto"}
 
 
 def load_state() -> dict:
@@ -369,6 +371,8 @@ def _status_payload_base() -> dict:
             "history": list(STATE["history"][-MAX_HISTORY:]),
             "key_configured": bool(read_key()),
             "busy": _proc is not None and _proc.poll() is None,
+            "quick_model": STATE.get("quick_model", "auto"),
+            "free_models": [{"id": m["id"], "name": m["name"]} for m in free_text_models()[:60]],
         }
 
 
@@ -422,6 +426,7 @@ def _normalize_catalog(raw: list) -> list[dict]:
             "context": item.get("context_length") or 0,
             "tools": "tools" in params,
             "free": prompt == 0 and completion == 0,
+            "text": set((item.get("architecture") or {}).get("output_modalities") or ["text"]) <= {"text"},  # text only, no audio
             "created": item.get("created") or 0,
         })
     models.sort(key=lambda m: (m["provider"] != "anthropic", m["name"].casefold()))
@@ -546,9 +551,13 @@ def balance_from_payload(data: object) -> dict:
     info = data.get("data", data) if isinstance(data, dict) else {}
     def money_or_none(value: object) -> float | None:
         return float(value) if isinstance(value, (int, float)) else None
+    # This is the spending cap of the key (limit, reset), not the account's credit balance.
     return {"usage": money_or_none(info.get("usage")) or 0.0,
+            "usage_daily": money_or_none(info.get("usage_daily")),
+            "usage_monthly": money_or_none(info.get("usage_monthly")),
             "limit_remaining": money_or_none(info.get("limit_remaining")),
-            "limit": money_or_none(info.get("limit"))}
+            "limit": money_or_none(info.get("limit")),
+            "limit_reset": info.get("limit_reset") if isinstance(info.get("limit_reset"), str) else None}
 
 
 def fetch_balance() -> None:
@@ -587,7 +596,7 @@ def save_key(key: object) -> None:
 
 
 # CLI lookup at call time: the app may start before Claude Code is installed.
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 CLI_HINT = ("Не найден Claude Code CLI. Установите его по инструкции Anthropic для вашей системы "
             "и перезапустите приложение.")
 
@@ -1055,6 +1064,188 @@ def transcribe(audio_b64: object, mime: object) -> None:
 
 # ---------------------------------------------------------------- main loop
 
+# ---------------------------------------------------------------- quick questions
+# Simple questions answered beside Claude Code: weather from Open-Meteo (free, no key) and one cheap
+# OpenRouter call for everything else. They never touch the Claude session, cost, or history.
+# Quick questions use only free models. They come from the live catalog (refreshed every 12 h);
+# this list is only the offline fallback. OpenRouter's own router over free models is always first.
+QUICK_FALLBACK = ["openrouter/free"]
+QUICK_TRIES = 4
+QUICK_CATALOG_MAX_AGE = CATALOG_MAX_AGE
+SERIOUS_RE = re.compile(
+    r"код|программ|функци|скрипт|баг\b|ошибк|рефактор|сборк|тест|python|swift|javascript|typescript|html|css|sql|git\b|api\b|"
+    r"архитектур|разработ|исправ|отладк|алгоритм|договор|юрист|диагноз|анализ",
+    re.IGNORECASE,
+)
+QUICK_TIMEOUT = 40
+WEATHER_RE = re.compile(r"погод\w*|weather|температур\w*|temperature", re.IGNORECASE)
+WEB_RE = re.compile(r"новост\w*|курс\w*|сегодня|сейчас|news|latest|today", re.IGNORECASE)
+FILLER_RE = re.compile(r"\b(какая|какой|какие|будет|там|завтра|сегодня|сейчас|прогноз)\b", re.IGNORECASE)
+WEATHER_CODES = {
+    0: "ясно", 1: "в основном ясно", 2: "переменная облачность", 3: "облачно", 45: "туман", 48: "туман с изморозью",
+    51: "морось", 53: "морось", 55: "морось", 61: "дождь", 63: "дождь", 65: "сильный дождь", 66: "ледяной дождь",
+    67: "ледяной дождь", 71: "снег", 73: "снег", 75: "сильный снег", 77: "снежная крупа", 80: "ливень", 81: "ливень",
+    82: "сильный ливень", 85: "снегопад", 86: "сильный снегопад", 95: "гроза", 96: "гроза с градом", 99: "гроза с градом",
+}
+
+
+def quick_intent(text: str) -> tuple[str, str]:
+    """Pick the route: ('serious', text) goes to the paid Claude session, ('weather', place) to Open-Meteo,
+    ('web', question) and ('chat', question) to a free model."""
+    if SERIOUS_RE.search(text) or len(text) > 500:
+        return "serious", text
+    if WEATHER_RE.search(text):
+        place = WEATHER_RE.sub(" ", text)
+        place = FILLER_RE.sub(" ", place)
+        place = re.sub(r"^\s*(в|во|на|для|for|in)\s+|\s+(в|во|на|for|in)\s*$", " ", place.strip(), flags=re.IGNORECASE)
+        return "weather", re.sub(r"\s+", " ", place).strip(" ?!.,:;")
+    if WEB_RE.search(text):
+        return "web", text
+    return "chat", text
+
+
+def _show(value: object, unit: str = "") -> str:
+    return "нет данных" if value is None else f"{value}{unit}"
+
+
+def _weather_answer(place: str) -> tuple[str, str]:
+    if not place:
+        raise ValueError("Укажите город после слова «погода».")
+    # Russian cases: "в Таррагоне" is locative. Try the nominative-looking forms and prefer an exact name match;
+    # fall back to the first result of the first form that returned anything.
+    variants = [place[:-1] + "а", place[:-1], place] if re.search(r"[еуиыю]$", place, re.IGNORECASE) else [place]
+    found, first_any = None, None
+    for name in dict.fromkeys(variants):
+        geo = _http_json("https://geocoding-api.open-meteo.com/v1/search?" + urlencode(
+            {"name": name, "count": 10, "language": "ru", "format": "json"}))
+        results = [r for r in (geo.get("results") or []) if isinstance(r, dict) and r.get("latitude") is not None]
+        exact = next((r for r in results if str(r.get("name", "")).casefold() == name.casefold()), None)
+        if exact:
+            found = exact
+            break
+        if first_any is None and results:
+            first_any = results[0]
+    found = found or first_any
+    if not found:
+        raise ValueError(f"Не нашёл населённый пункт «{place}». Уточните название или страну.")
+    forecast = _http_json("https://api.open-meteo.com/v1/forecast?" + urlencode({
+        "latitude": found["latitude"], "longitude": found["longitude"],
+        "current": "temperature_2m,apparent_temperature,precipitation,wind_speed_10m,weather_code",
+        "daily": "temperature_2m_max,temperature_2m_min", "timezone": "auto", "forecast_days": 1,
+    }))
+    cur = forecast.get("current") or {}
+    daily = forecast.get("daily") or {}
+    where = ", ".join(str(x) for x in (found.get("name"), found.get("admin1"), found.get("country")) if x)
+    low = (daily.get("temperature_2m_min") or [None])[0]
+    high = (daily.get("temperature_2m_max") or [None])[0]
+    text = (f"{where}: сейчас {_show(cur.get('temperature_2m'), '°C')} "
+            f"(ощущается {_show(cur.get('apparent_temperature'), '°C')}), {WEATHER_CODES.get(cur.get('weather_code'), 'нет данных')}.\n"
+            f"Ветер {_show(cur.get('wind_speed_10m'), ' км/ч')}, осадки {_show(cur.get('precipitation'), ' мм')}.\n"
+            f"Сегодня: от {_show(low, '°C')} до {_show(high, '°C')}.")
+    return text, "Open-Meteo · бесплатно"
+
+
+def _http_json(url: str, *, body: dict | None = None, headers: dict | None = None):
+    data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+    request_headers = {"User-Agent": "StiwBridge", "Accept": "application/json", **(headers or {})}
+    if body is not None:
+        request_headers["Content-Type"] = "application/json"
+    request = Request(url, data=data, headers=request_headers, method="GET" if body is None else "POST")
+    with urlopen(request, timeout=QUICK_TIMEOUT, context=_ssl_context()) as response:
+        return json.loads(response.read(2_000_000).decode("utf-8"))
+
+
+def _catalog_is_stale() -> bool:
+    try:
+        return time.time() - CATALOG_FILE.stat().st_mtime > QUICK_CATALOG_MAX_AGE
+    except OSError:
+        return True
+
+
+def free_text_models() -> list[dict]:
+    """Free models that answer in text, OpenRouter's router first, then by context size."""
+    free = [m for m in catalog_snapshot() if m["free"] and m.get("text", True) and not m["id"].endswith(":batch")]
+    free.sort(key=lambda m: (m["id"] != "openrouter/free", -int(m.get("context") or 0), m["id"]))
+    return free
+
+
+_last_catalog_try = 0.0
+
+
+def quick_candidates() -> list[str]:
+    """Free models to try for one question: the pinned one first, then the rest. Never a paid model."""
+    global _last_catalog_try
+    if _catalog_is_stale() and time.time() - _last_catalog_try > 3600:  # offline: retry at most hourly
+        _last_catalog_try = time.time()
+        load_catalog()
+    free_ids = [m["id"] for m in free_text_models()] or list(QUICK_FALLBACK)
+    with _state_lock:
+        pinned = STATE.get("quick_model", "auto")
+    if pinned in free_ids:
+        free_ids = [pinned] + [i for i in free_ids if i != pinned]
+    return free_ids[:QUICK_TRIES]
+
+
+def _openrouter_quick(question: str, *, web: bool) -> tuple[str, str, list[str]]:
+    key = read_key()
+    if not key:
+        raise ValueError("Нет ключа OpenRouter. Откройте настройки (⚙) и вставьте ключ sk-or-…")
+    messages = [
+        {"role": "system", "content": "Отвечай по-русски, коротко и по делу. Если используешь поиск, назови источники."},
+        {"role": "user", "content": question},
+    ]
+    errors: list[str] = []
+    for model in quick_candidates():
+        body: dict = {"model": model, "messages": messages, "max_tokens": 900}
+        if web:
+            body["plugins"] = [{"id": "web", "max_results": 3}]
+        try:
+            data = _http_json("https://openrouter.ai/api/v1/chat/completions", body=body,
+                              headers={"Authorization": f"Bearer {key}"})
+            message = ((data.get("choices") or [{}])[0]).get("message") or {}
+            text = str(message.get("content") or "").strip()
+            if not text:
+                raise RuntimeError("пустой ответ")
+        except Exception as exc:  # noqa: BLE001 - any failure moves to the next free model
+            log(f"quick model {model} failed: {exc!r}")
+            errors.append(f"{model}: {type(exc).__name__}")
+            continue
+        sources = []
+        for note in message.get("annotations") or []:
+            url = (note.get("url_citation") or {}).get("url") if isinstance(note, dict) else None
+            if isinstance(url, str) and url.startswith("https://"):
+                sources.append(url)
+        cost = (data.get("usage") or {}).get("cost")
+        if isinstance(cost, (int, float)) and cost > 0:
+            cost_label = f"${float(cost):.4f}"
+        else:
+            cost_label = "бесплатно"
+        hosts = sorted({urlparse(u).hostname or "" for u in sources} - {""})
+        meta = f"{data.get('model') or model} · {cost_label}" + (f" · источники: {', '.join(hosts)}" if hosts else "")
+        return text, meta, sources
+    raise RuntimeError("Бесплатные модели сейчас не ответили. Попробуйте через минуту. (" + "; ".join(errors) + ")")
+
+
+def run_quick(text: str) -> None:
+    kind, payload = quick_intent(text)
+    if kind == "serious":
+        emit("quick_result", ok=True, escalate=True, text=payload, meta="задача для Claude · платная модель")
+        return
+    try:
+        if kind == "weather":
+            answer, meta = _weather_answer(payload)
+        else:
+            answer, meta, _sources = _openrouter_quick(payload, web=kind == "web")
+        emit("quick_result", ok=True, text=answer, meta=meta)
+    except (ValueError, RuntimeError) as exc:
+        emit("quick_result", ok=False, text=str(exc), meta="")
+    except Exception as exc:  # noqa: BLE001 - network and parsing errors shown as one line
+        log(f"quick failed: {exc!r}")
+        emit("quick_result", ok=False, text="Не получилось ответить: проверьте интернет и ключ OpenRouter.", meta="")
+    if kind != "weather":
+        fetch_balance()
+
+
 def handle(request: dict) -> None:
     kind = request.get("type")
     if kind == "status":
@@ -1075,6 +1266,19 @@ def handle(request: dict) -> None:
             long_session = should_auto_compact(STATE)
         target = _auto_compact_then_send if long_session else run_claude
         threading.Thread(target=_in_turn, args=(target, text, files), daemon=True).start()
+    elif kind == "quick_model":
+        choice = request.get("id")
+        free_ids = {m["id"] for m in free_text_models()}
+        if choice == "auto" or (isinstance(choice, str) and choice in free_ids):
+            with _state_lock:
+                STATE["quick_model"] = choice
+                save_state()
+        emit("status", **status_payload())
+    elif kind == "quick":
+        # Runs beside any Claude turn: no _turn_lock, no session, no history.
+        text = str(request.get("text", "")).strip()[:2000]
+        if text:
+            threading.Thread(target=run_quick, args=(text,), daemon=True).start()
     elif kind == "stop":
         stop_claude()
         stop_speaking()
